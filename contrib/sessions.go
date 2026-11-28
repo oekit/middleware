@@ -50,7 +50,7 @@ func SessionsMany(names []string, store Store) app.HandlerFunc {
 }
 
 // RegisterSessions 跟 Sessions 等价,只是用 h *server.Hertz 直接调,
-// 跟 RegisterPprof/RegisterDebug 风格统一。
+// 跟 RegisterDebug 风格统一。
 func RegisterSessions(h *server.Hertz, name string, store Store) {
 	h.Use(Sessions(name, store))
 }

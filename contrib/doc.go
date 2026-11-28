@@ -16,7 +16,7 @@
 //   - hertz-contrib/keyauth    → KeyAuth
 //   - hertz-contrib/csrf       → CSRFMiddleware
 //   - hertz-contrib/sessions   → Sessions / RegisterSessions
-//   - hertz-contrib/pprof      → RegisterPprof / RegisterDebug(WithPrefix)
+//   - hertz-contrib/pprof      → RegisterDebug(WithPrefix) / RegisterDebugGroup
 //   - swaggo/http-swagger      → SwaggerV2(WithPrefix) 系列
 //   - hertz-contrib/gzip       → GzipMiddleware
 //   - hertz-contrib/etag       → ETagMiddleware
