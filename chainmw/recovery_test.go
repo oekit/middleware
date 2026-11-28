@@ -3,11 +3,14 @@ package chainmw
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
+	"github.com/oekit/concurrency/async"
 	"github.com/oekit/core/chain"
 	"github.com/oekit/core/transport"
+	pkgerrors "github.com/oekit/pkg/errors"
 )
 
 // TestRecoveryCapturesPanic 验证 panic 被捕获为 *chain.PanicError 返回，
@@ -355,5 +358,130 @@ func TestRecoveryReportBeforeLog(t *testing.T) {
 	h(context.Background(), "req")
 	if len(order) != 2 || order[0] != "report" || order[1] != "log" {
 		t.Fatalf("execution order = %v, want [report log] (#138)", order)
+	}
+}
+
+// TestRecoveryReportsWrappedPanicErrorReturnPath 回归 #331：下游返回的
+// *chain.PanicError 被任何一层 %w 包装后，返回错误路径仍必须走上报钩子
+// 与 [panic] recovered 日志（core#194 在 core/chain 用 errors.As 修过同一
+// 病灶，chainmw 此前是精确断言 err.(*chain.PanicError)——包装即静默漏报）。
+// 上报钩子收到的必须是**链内原指针**（identity 不变），err 本体原样透传。
+func TestRecoveryReportsWrappedPanicErrorReturnPath(t *testing.T) {
+	rec := &captureLogger{}
+	called := false
+	var got *chain.PanicError
+	sentinel := &chain.PanicError{Value: "wrapped-boom", Stack: "fake-stack"}
+	h := chain.Finalize(func(_ context.Context, _ any) (any, error) {
+		return nil, fmt.Errorf("inner middleware: %w", sentinel)
+	}, Recovery(
+		WithRecoveryLogger(rec),
+		WithRecoveryReporter(func(_ context.Context, _ any, pv *chain.PanicError) {
+			called = true
+			got = pv
+		}),
+	))
+
+	resp, err := h(context.Background(), "req")
+	if !called {
+		t.Fatal("reporter must be called for %w-wrapped *chain.PanicError return path (#331)")
+	}
+	if got != sentinel {
+		t.Errorf("reported pv = %v, want the original *chain.PanicError (identity preserved)", got)
+	}
+	// err 本体原样透传：包装形态与原始指针都不得被改写。
+	var pe *chain.PanicError
+	if !errors.As(err, &pe) || pe != sentinel {
+		t.Errorf("err = %v, want passthrough still unwrapping to sentinel", err)
+	}
+	if resp != nil {
+		t.Errorf("resp = %v, want nil", resp)
+	}
+
+	out := rec.text()
+	if !strings.Contains(out, "[panic] recovered") || !strings.Contains(out, "ERROR") {
+		t.Fatalf("missing panic error log for wrapped *PanicError: %s", out)
+	}
+	if !strings.Contains(out, "panic=wrapped-boom") {
+		t.Errorf("log missing panic value: %s", out)
+	}
+}
+
+// TestRecoveryReportsAsyncPanicErrorReturnPath 回归 #331：concurrency/async
+// 的统一收编载体（RunSafe*/FanIn/singleflight）以 error 形式穿过链时，
+// chainmw 必须同样上报+记日志——它不匹配 *chain.PanicError，此前这条路径
+// 零观测。适配给钩子的 *chain.PanicError 保留 Value/Stack，async 的 Task
+// 标签以 task 字段回显进日志；err 本体仍是原 *async.PanicError（identity）。
+func TestRecoveryReportsAsyncPanicErrorReturnPath(t *testing.T) {
+	rec := &captureLogger{}
+	called := false
+	var got *chain.PanicError
+	aerr := &async.PanicError{Value: "async-boom", Stack: []byte("async-stack"), Task: "worker"}
+	h := chain.Finalize(func(_ context.Context, _ any) (any, error) {
+		return nil, fmt.Errorf("fanin slot: %w", aerr)
+	}, Recovery(
+		WithRecoveryLogger(rec),
+		WithRecoveryReporter(func(_ context.Context, _ any, pv *chain.PanicError) {
+			called = true
+			got = pv
+		}),
+	))
+
+	_, err := h(context.Background(), "req")
+	if !called {
+		t.Fatal("reporter must be called for *async.PanicError return path (#331)")
+	}
+	if got == nil || got.Value != "async-boom" || got.Stack != "async-stack" {
+		t.Fatalf("reported pv = %+v, want Value=async-boom Stack=async-stack", got)
+	}
+	var aerrBack *async.PanicError
+	if !errors.As(err, &aerrBack) || aerrBack != aerr {
+		t.Errorf("err = %v, want passthrough to the original *async.PanicError", err)
+	}
+
+	out := rec.text()
+	if !strings.Contains(out, "[panic] recovered") {
+		t.Fatalf("missing panic error log for async carrier: %s", out)
+	}
+	if !strings.Contains(out, "panic=async-boom") {
+		t.Errorf("log missing panic value: %s", out)
+	}
+	if !strings.Contains(out, "task=worker") {
+		t.Errorf("log missing async Task echo: %s", out)
+	}
+}
+
+// TestRecoveryReportsPkgPanicErrorReturnPath 回归 #331：org panic 收编单源
+// pkg/errors.PanicError（#381，Recovered 产出）以 error 形式返回时同样要进
+// 上报与日志——它也不匹配 *chain.PanicError。
+func TestRecoveryReportsPkgPanicErrorReturnPath(t *testing.T) {
+	rec := &captureLogger{}
+	called := false
+	var got *chain.PanicError
+	perr := &pkgerrors.PanicError{Value: "pkg-boom", Stack: []byte("pkg-stack")}
+	h := chain.Finalize(func(_ context.Context, _ any) (any, error) {
+		return nil, fmt.Errorf("worker: %w", perr)
+	}, Recovery(
+		WithRecoveryLogger(rec),
+		WithRecoveryReporter(func(_ context.Context, _ any, pv *chain.PanicError) {
+			called = true
+			got = pv
+		}),
+	))
+
+	_, err := h(context.Background(), "req")
+	if !called {
+		t.Fatal("reporter must be called for *pkgerrors.PanicError return path (#331)")
+	}
+	if got == nil || got.Value != "pkg-boom" || got.Stack != "pkg-stack" {
+		t.Fatalf("reported pv = %+v, want Value=pkg-boom Stack=pkg-stack", got)
+	}
+	var perrBack *pkgerrors.PanicError
+	if !errors.As(err, &perrBack) || perrBack != perr {
+		t.Errorf("err = %v, want passthrough to the original *pkgerrors.PanicError", err)
+	}
+
+	out := rec.text()
+	if !strings.Contains(out, "[panic] recovered") || !strings.Contains(out, "panic=pkg-boom") {
+		t.Fatalf("missing panic error log for pkg carrier: %s", out)
 	}
 }

@@ -2,11 +2,14 @@ package chainmw
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"runtime/debug"
 
+	"github.com/oekit/concurrency/async"
 	"github.com/oekit/core/chain"
 	"github.com/oekit/logx"
+	pkgerrors "github.com/oekit/pkg/errors"
 )
 
 var recoveryLog = logx.Delegating("chainmw-recovery")
@@ -41,7 +44,9 @@ func WithRecoveryLogger(l logx.Logger) RecoveryOption {
 // （先例：根包 mw.RecoveryMiddleware 的 safeReport，2026-09-05 复审修复）。
 //
 // 与 core/chain.WithPanicReporter 的差异：本钩子带 logx 日志与 panic 隔离，
-// 且参数为 *chain.PanicError（与 Recovery 的错误返回类型一致）。
+// 且参数为 *chain.PanicError（与 Recovery 的错误返回类型一致）。下游以
+// *chain.PanicError 返回时收到的是**原指针**；以 async/pkg 收编载体返回时
+// 收到的是适配副本（Value/Stack 保留，见 asPanicError）。
 func WithRecoveryReporter(fn func(ctx context.Context, req any, pv *chain.PanicError)) RecoveryOption {
 	return func(c *recoveryConfig) { c.reporter = fn }
 }
@@ -57,9 +62,13 @@ func WithRecoveryLogFields(fn func(ctx context.Context, req any, pv *chain.Panic
 //
 // 行为：下游 panic 被捕获为 *chain.PanicError → 经 panic 隔离的监控钩子
 // 上报 → 记 Error 日志 → 以错误返回（链不中断）。上报先于日志（#138）：
-// 日志路径自身出问题时上报钩子已经执行。下游**以 *PanicError 形式返回**
-// （例如链上内层的 core/chain.Timeout 已把 panic 收编成错误再上抛）走同一
-// 上报+日志口径，与「直接 panic」的路径一致。响应转换由调用方的错误出口
+// 日志路径自身出问题时上报钩子已经执行。下游**以 panic 收编载体形式返回**
+// （例如链上内层的 core/chain.Timeout 已把 panic 收编成错误再上抛、业务
+// handler 透传 async.RunSafe* 的收编结果）走同一上报+日志口径，与「直接
+// panic」的路径一致：判定经 asPanicError（errors.As，%w 包装不丢，
+// #331/core#194），覆盖 *chain.PanicError / *pkgerrors.PanicError /
+// *async.PanicError 三个 org 载体——后两者适配成 *chain.PanicError 供钩子
+// 消费，err 本体原样透传。响应转换由调用方的错误出口
 // 负责（hertz/chainmw.Wrap 的 WithOnError/默认 mw.Fail、kitex 侧透传给
 // kitex 错误处理）。
 //
@@ -69,7 +78,10 @@ func WithRecoveryLogFields(fn func(ctx context.Context, req any, pv *chain.Panic
 // （hertz 无默认 PanicHandler ⇒ 连接冲垮）。
 //
 // 与 core/chain.Recovery 的关系：捕获/转换语义一致（含「以 *PanicError
-// 返回」这条上报路径）；本实现叠加 logx 日志与上报/日志 panic 隔离，为
+// 返回」这条上报路径）；本实现叠加 logx 日志与上报/日志 panic 隔离，且
+// 返回路径额外覆盖 async/pkg 两个收编载体（core/chain 维持 stdlib-only
+// 依赖面只认自己的 *PanicError——给 core 拉进 pkg/concurrency 换跨载体
+// 统一代价过大，收敛在本包这层），为
 // 「一份逻辑两端跑」的内核（根包 mw 的 Hertz 栈与 kitex 经 ToKitex 桥接均
 // 复用本实现）。注：内外两层都是本中间件嵌套时，*PanicError 返回路径会双记
 // 日志/双上报——core/chain.Recovery 同样如此，保持与 core 语义一致优先。
@@ -94,19 +106,22 @@ func Recovery(opts ...RecoveryOption) chain.Middleware {
 					pv := &chain.PanicError{Value: r, Stack: string(debug.Stack())}
 					// 先上报、后打日志（#138）：日志路径出问题时上报钩子已执行。
 					cfg.reportIsolated(ctx, req, pv)
-					cfg.logPanic(ctx, req, pv)
+					cfg.logPanic(ctx, req, pv, "")
 					resp, err = nil, pv
 				}
 			}()
 			resp, err = next(ctx, req)
-			// 下游以 *PanicError **形式返回**（例如下游中间的 Timeout 已把
-			// panic 收编成错误再往上抛）⇒ 同样走日志与上报钩子，与「直接
-			// panic」的路径口径一致（对齐 core/chain.Recovery 的第二条上报
-			// 路径；否则这类 panic 不进 Sentry 等上报、连 [panic] recovered
-			// 日志都没有——带日志的实现反而在该路径零观测，#123）。
-			if pe, ok := err.(*chain.PanicError); ok {
+			// 下游以 panic 收编载体 **形式返回**（例如下游中间的 Timeout 已把
+			// panic 收编成错误再往上抛、业务 handler 透传 async.RunSafe* 的
+			// 收编结果）⇒ 同样走日志与上报钩子，与「直接 panic」的路径口径
+			// 一致（对齐 core/chain.Recovery 的第二条上报路径；否则这类
+			// panic 不进 Sentry 等上报、连 [panic] recovered 日志都没有——
+			// 带日志的实现反而在该路径零观测，#123）。#331：判定必须
+			// errors.As（core#194 同病灶）且覆盖 org 三个收编载体，见
+			// asPanicError。
+			if pe, task := asPanicError(err); pe != nil {
 				cfg.reportIsolated(ctx, req, pe)
-				cfg.logPanic(ctx, req, pe)
+				cfg.logPanic(ctx, req, pe, task)
 			}
 			return resp, err
 		}
@@ -141,7 +156,10 @@ func (c *recoveryConfig) logIsolatedPanic(ctx context.Context, msg, panicKey str
 
 // logPanic 输出 panic 日志（panic 隔离，#138）。字段顺序：自定义构建器优先；
 // 默认 panic/stack/kind/op（无 transport 上下文时 kind/op 为 "-"）。
-func (c *recoveryConfig) logPanic(ctx context.Context, req any, pv *chain.PanicError) {
+// task 非空（下游返回的是 async.Labeled 收编载体，经 asPanicError 适配）时
+// 末尾追加 task 字段回显——async 的 Task 标签在适配成 *chain.PanicError 后
+// 只剩这一处可观测面（#331）；自定义构建器看不到 Task，同样在此补挂。
+func (c *recoveryConfig) logPanic(ctx context.Context, req any, pv *chain.PanicError, task string) {
 	// 与 reportIsolated 同款隔离：panic 值是 Error() 会炸的 error 时，把
 	// pv.Value 塞进 kv 交给日志后端（slog logValue 直接调 err.Error()）就会
 	// 二次 panic；字段构建器、logger 后端同样可能炸。隔离保证日志路径永远
@@ -158,7 +176,52 @@ func (c *recoveryConfig) logPanic(ctx context.Context, req any, pv *chain.PanicE
 		kind, op := transportInfo(ctx)
 		kvs = []any{"panic", pv.Value, "stack", pv.Stack, "kind", kind, "op", op}
 	}
+	if task != "" {
+		kvs = append(kvs, "task", task)
+	}
 	c.logger.CtxError(ctx, panicLogMessage, kvs...)
+}
+
+// asPanicError 把下游以 error 形式返回的 panic 收编载体统一成
+// *chain.PanicError（上报/日志钩子的固定参数形态），并回传任务标签
+// （仅 async.Labeled 变体非空）。返回 (nil, "") 表示 err 不是 panic 错误，
+// 普通业务错误不触发上报/日志。
+//
+// #331 / core#194：判定必须 errors.As 而非精确断言 err.(*chain.PanicError)
+// ——被任何一层 %w 包装（中间件再包、Timeout 收编后再 wrap）精确断言就
+// 静默失效，上报钩子与日志整条漏掉。org 内三个收编载体逐一匹配：
+//
+//   - *chain.PanicError：本链原生载体，**原指针透传**（identity 不变，
+//     既有调用方/测试依赖同一指针）；
+//   - *pkgerrors.PanicError：org panic 收编单源（#381，errors.Recovered 产出）；
+//   - *async.PanicError：concurrency 统一载体（RunSafe*/FanIn/singleflight），
+//     额外携带 Task 标签。
+//
+// 后两者是**适配**（复制 Value/Stack 进 *chain.PanicError 供钩子消费，
+// Stack []byte → string）：返回给调用方的 err 本体不改、错误链不动，
+// 调用方 errors.As 照旧直达原载体。
+//
+// 不做 type alias 统一（Option C）：core/chain.PanicError 的 Stack 是
+// string、Error() 文案也不同，改 alias 波及 core/middleware/hertz/kitex/
+// concurrency 五仓与下游字符串断言——适配层把破坏面收敛在本包内。
+// 新增收编载体类型时在此追加一个 errors.As 分支即可。
+func asPanicError(err error) (pe *chain.PanicError, task string) {
+	if err == nil {
+		return nil, ""
+	}
+	var chainPE *chain.PanicError
+	if errors.As(err, &chainPE) {
+		return chainPE, ""
+	}
+	var pkgPE *pkgerrors.PanicError
+	if errors.As(err, &pkgPE) {
+		return &chain.PanicError{Value: pkgPE.Value, Stack: string(pkgPE.Stack)}, ""
+	}
+	var asyncPE *async.PanicError
+	if errors.As(err, &asyncPE) {
+		return &chain.PanicError{Value: asyncPE.Value, Stack: string(asyncPE.Stack)}, asyncPE.Task
+	}
+	return nil, ""
 }
 
 // reportIsolated 在 panic 隔离下调用上报钩子（见 WithRecoveryReporter）。
