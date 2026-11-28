@@ -20,8 +20,6 @@ import (
 	"github.com/hertz-contrib/cache/persist"
 )
 
-// resetCacheState 重置全局 cacheState,测试隔离。
-
 // TestCache_DefaultReturnsMiddleware 验证 Cache() 默认参数返回有效 middleware。
 func TestCache_DefaultReturnsMiddleware(t *testing.T) {
 	mw := Cache()
@@ -81,8 +79,6 @@ func TestCache_IgnoreQueryOrder(t *testing.T) {
 
 // TestCache_AllOptionsCombined 验证多选项组合不 panic。
 func TestCache_AllOptionsCombined(t *testing.T) {
-	resetCacheState()
-
 	strategy := func(_ context.Context, _ *app.RequestContext) (bool, cache.Strategy) {
 		return true, cache.Strategy{}
 	}
@@ -103,32 +99,10 @@ func TestCache_AllOptionsCombined(t *testing.T) {
 	}
 }
 
-func resetCacheState() {
-	globalCacheState = cacheState{}
-}
-
-// TestGlobalCache_LaterOptionsPanic 回归 #300：GlobalCache 冻结后二次调用
-// 携带任何 option 必须 panic——旧实现静默忽略并告警，多路由组第二组会
-// 错用第一组 store/prefix 配置且无错误信号。
-func TestGlobalCache_LaterOptionsPanic(t *testing.T) {
-	resetCacheState()
-
-	if GlobalCache(WithCachePrefix("first-prefix")) == nil {
-		t.Fatal("GlobalCache first call should return handler")
-	}
-	defer func() {
-		if r := recover(); r == nil {
-			t.Fatal("★ GlobalCache 二次带 option 必须 panic（全局实例已冻结，#300）")
-		}
-	}()
-	_ = GlobalCache(WithCachePrefix("second-prefix"))
-}
-
 // TestCache_PerCallInstancesIsolated 回归 #300：Cache 每次调用独立构造——
 // 两个路由组分别配不同 store/prefix/TTL 时各用各的，不再静默共享首个
 // 全局实例（旧实现第二组 option 全被丢弃）。
 func TestCache_PerCallInstancesIsolated(t *testing.T) {
-	resetCacheState()
 	storeA := newRecordingStore(time.Minute)
 	storeB := newRecordingStore(time.Minute)
 	h := server.New(
@@ -183,15 +157,14 @@ func TestCache_PerCallInstancesIsolated(t *testing.T) {
 	}
 }
 
-// TestGlobalCache_SecondCallWithoutOptsReturnsHandler 兼容档：二次调用不带
-// option 时返回同一全局 handler（含 GET 守卫），行为与首次一致。
-func TestGlobalCache_SecondCallWithoutOptsReturnsHandler(t *testing.T) {
-	resetCacheState()
-
-	first := GlobalCache()
-	second := GlobalCache()
+// TestCache_RepeatedCallsReturnUsableHandlers #300：重复调用各自返回可用
+// 独立 handler（历史全局单例形态已删除），且每个 handler 都带 GET 守卫
+// （POST 不缓存）。
+func TestCache_RepeatedCallsReturnUsableHandlers(t *testing.T) {
+	first := Cache()
+	second := Cache()
 	if first == nil || second == nil {
-		t.Fatal("GlobalCache() 应返回非 nil handler")
+		t.Fatal("Cache() 应返回非 nil handler")
 	}
 
 	newSrv := func(mw app.HandlerFunc) (*server.Hertz, *atomic.Int32) {
@@ -222,7 +195,6 @@ func TestGlobalCache_SecondCallWithoutOptsReturnsHandler(t *testing.T) {
 // POST/PUT 不缓存(2026-09-05 复审修复:上游 NewCacheByRequestURI 不分方法,
 // ekit 包装层加默认 GET 守卫,对齐文档宣称的"GET 缓存"语义)。
 func TestCache_GetOnlyDefault(t *testing.T) {
-	resetCacheState()
 	h := server.New(
 		server.WithHostPorts("127.0.0.1:0"),
 		server.WithDisablePrintRoute(true),
@@ -254,7 +226,6 @@ func TestCache_GetOnlyDefault(t *testing.T) {
 // TestCache_CustomStrategyOptsOut 方法守卫仅在默认 strategy 下生效;
 // 业务显式 WithCacheStrategyByRequest 时自行决定缓存什么。
 func TestCache_CustomStrategyOptsOut(t *testing.T) {
-	resetCacheState()
 	h := server.New(
 		server.WithHostPorts("127.0.0.1:0"),
 		server.WithDisablePrintRoute(true),
@@ -282,7 +253,6 @@ func TestCache_CustomStrategyOptsOut(t *testing.T) {
 // 稳定可哈希的身份头，缓存重放 Set-Cookie 的风险仍在。带 Authorization
 // 的请求不再放行，改按身份哈希 key 缓存（见 TestCache_AuthHashScopesKey）。
 func TestCache_SkipsAuthenticatedRequests(t *testing.T) {
-	resetCacheState()
 	store := newRecordingStore(time.Minute)
 	h := server.New(
 		server.WithHostPorts("127.0.0.1:0"),
@@ -382,7 +352,6 @@ func containsKey(keys []string, key string) bool {
 // 命中各自的条目。修复前默认 key=RequestURI 不含身份维度，A 的认证响应
 // （含 Set-Cookie）会被 B 命中——会话泄露。
 func TestCache_AuthHashScopesDefaultKey(t *testing.T) {
-	resetCacheState()
 	store := newRecordingStore(time.Minute)
 	h := server.New(
 		server.WithHostPorts("127.0.0.1:0"),
@@ -441,7 +410,6 @@ func TestCache_AuthHashScopesDefaultKey(t *testing.T) {
 // TestCache_DefaultKeyAnonymousMatchesOldDefault 回归：无 Authorization 的
 // 请求默认 key 仍为 prefix+RequestURI（不含身份后缀）——不破坏现有匿名用法。
 func TestCache_DefaultKeyAnonymousMatchesOldDefault(t *testing.T) {
-	resetCacheState()
 	store := newRecordingStore(time.Minute)
 	h := server.New(
 		server.WithHostPorts("127.0.0.1:0"),
@@ -538,7 +506,6 @@ func TestNormalizeQueryOrder_ByteLevelBijection(t *testing.T) {
 // 且 sort=desc，语义完全不同）必须各自执行 handler、各自持有缓存条目——
 // 修复前 B 命中 A 的缓存体，缓存投毒/串响应。
 func TestCache_IgnoreQueryOrderNoEncodedCollision(t *testing.T) {
-	resetCacheState()
 	store := newRecordingStore(time.Minute)
 	h := server.New(
 		server.WithHostPorts("127.0.0.1:0"),
@@ -599,7 +566,6 @@ func TestCache_IgnoreQueryOrderNoEncodedCollision(t *testing.T) {
 // /files/a%2Fb?x=1 与 /files/a/b?x=1 归一后不得同键（parsed.Path 是解码值，
 // 原实现把两者塌缩成一个缓存条目）。
 func TestCache_IgnoreQueryOrderEncodedPathNotCollapsed(t *testing.T) {
-	resetCacheState()
 	store := newRecordingStore(time.Minute)
 	h := server.New(
 		server.WithHostPorts("127.0.0.1:0"),
@@ -636,7 +602,6 @@ func TestCache_IgnoreQueryOrderEncodedPathNotCollapsed(t *testing.T) {
 // 组合：query 顺序归一化后追加 auth 哈希——两种顺序、同一凭证命中同一
 // 条目（normalizeQueryOrder 是上游未导出函数的本仓复刻，需钉住口径）。
 func TestCache_IgnoreQueryOrderWithAuthSuffix(t *testing.T) {
-	resetCacheState()
 	store := newRecordingStore(time.Minute)
 	h := server.New(
 		server.WithHostPorts("127.0.0.1:0"),
@@ -696,7 +661,6 @@ func idKeySuffix(t *testing.T, pairs ...[2]string) string {
 // 头哈希（|id:<hash>），不同网关用户各自持有条目；同一用户重复请求命中
 // 自己的条目。
 func TestCache_AuthIdentityHeadersScopeKey(t *testing.T) {
-	resetCacheState()
 	store := newRecordingStore(time.Minute)
 	h := server.New(
 		server.WithHostPorts("127.0.0.1:0"),
@@ -760,7 +724,6 @@ func TestCache_AuthIdentityHeadersScopeKey(t *testing.T) {
 // Authorization 哈希相同，身份头不同 ⇒ 必须不同条目。修复前两类请求同键
 // （auth 哈希相同 + key 无身份头维度），跨用户共享。
 func TestCache_ServiceTokenTopologyScopesIdentity(t *testing.T) {
-	resetCacheState()
 	store := newRecordingStore(time.Minute)
 	h := server.New(
 		server.WithHostPorts("127.0.0.1:0"),
@@ -808,7 +771,6 @@ func TestCache_ServiceTokenTopologyScopesIdentity(t *testing.T) {
 // TestCache_SkipsAuthenticatedRequests）。两个带 Cookie 的不同用户不得
 // 共享条目。
 func TestCache_IdentityHeaderWithCookieScopedCache(t *testing.T) {
-	resetCacheState()
 	store := newRecordingStore(time.Minute)
 	h := server.New(
 		server.WithHostPorts("127.0.0.1:0"),
@@ -850,7 +812,6 @@ func TestCache_IdentityHeaderWithCookieScopedCache(t *testing.T) {
 // 清单后同样按身份隔离；覆盖后缺省 X-Auth-* 头不再参与 key（显式清单是
 // 完整声明）。
 func TestCache_WithCacheIdentityHeadersCustom(t *testing.T) {
-	resetCacheState()
 	store := newRecordingStore(time.Minute)
 	h := server.New(
 		server.WithHostPorts("127.0.0.1:0"),
@@ -900,7 +861,6 @@ func TestCache_WithCacheIdentityHeadersCustom(t *testing.T) {
 // 此时请求仍属「无稳定身份维度」，带 Cookie 时必须被守卫放行不缓存
 // （不得落在纯 RequestURI key 上）。
 func TestCache_IdentityHeadersEmptyValueNotAnIdentity(t *testing.T) {
-	resetCacheState()
 	store := newRecordingStore(time.Minute)
 	h := server.New(
 		server.WithHostPorts("127.0.0.1:0"),

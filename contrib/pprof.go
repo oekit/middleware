@@ -18,52 +18,9 @@ import (
 var debugLog = logx.Delegating("middleware-debug")
 
 // PprofDefaultPrefix 是 hertz-contrib/pprof 默认暴露路径,业务如需隐藏可
-// 通过 WithPprofPrefix 改写,例如挂到 "/internal/debug/pprof" 避免被公网
+// 通过 WithDebugPrefix 改写,例如挂到 "/internal/debug/pprof" 避免被公网
 // 扫描到。
 const PprofDefaultPrefix = "/debug/pprof"
-
-// PprofOption 配置 RegisterPprof(纯 pprof 桥接,无鉴权无 fgprof)。
-type PprofOption func(*pprofConfig)
-
-type pprofConfig struct {
-	prefix string
-}
-
-// WithPprofPrefix 自定义 pprof URL 前缀,默认 /debug/pprof。
-func WithPprofPrefix(prefix string) PprofOption {
-	return func(c *pprofConfig) {
-		if prefix != "" {
-			c.prefix = prefix
-		}
-	}
-}
-
-// PprofInfo 返回 RegisterPprof 实际生效的注册信息,供业务侧日志/健康检查
-// 等场景使用。
-type PprofInfo struct {
-	Prefix string
-}
-
-// RegisterPprof 在 h *server.Hertz 上注册 11 个 pprof 端点(无鉴权无 fgprof)。
-//
-// 与 hertz-contrib/pprof.Register 等价,仅做 Option 包装,让 ekit 调用方
-// 享受函数选项 + 统一默认值。
-//
-// 官方依据:https://github.com/cloudwego/hertz#extensions 与
-// https://github.com/hertz-contrib/pprof(README)。
-//
-// 注意:这会向 h 注册 11 条 GET/POST 路由(/, /cmdline, /profile, /symbol,
-// /trace, /allocs, /block, /goroutine, /heap, /mutex, /threadcreate),
-// 务必仅在内部网络或鉴权之后暴露;公网部署请改用 RegisterDebug(支持
-// WithDebugAuth 鉴权)。
-func RegisterPprof(h *server.Hertz, opts ...PprofOption) PprofInfo {
-	cfg := &pprofConfig{prefix: PprofDefaultPrefix}
-	for _, opt := range opts {
-		opt(cfg)
-	}
-	hertzcontribpprof.Register(h, cfg.prefix)
-	return PprofInfo{Prefix: cfg.prefix}
-}
 
 // DebugOption 配置 RegisterDebug/RegisterDebugGroup。
 type DebugOption func(*debugConfig)
@@ -177,10 +134,10 @@ func debugAuthGuard(token string) app.HandlerFunc {
 
 // RegisterDebug 在 h *server.Hertz 上注册带鉴权 + fgprof 选项的 pprof 端点。
 //
-// 与 RegisterPprof 区别:支持鉴权(防止公网被扫到)和 fgprof(非阻塞 CPU
-// profiling)。默认无鉴权、无 fgprof,业务按需 WithDebugAuth/WithDebugFgprof。
+// 默认无鉴权、无 fgprof,业务按需 WithDebugAuth/WithDebugFgprof。
 // WithDebugPrefix 同时作用于 pprof 与 fgprof(fgprof 挂兄弟目录,见
-// WithDebugFgprofPrefix)。
+// WithDebugFgprofPrefix)。这是本包唯一的进程级 pprof 注册入口;公网部署
+// 务必开 WithDebugAuth 鉴权(或走前置 gateway)。
 //
 // 用法:
 //
@@ -234,9 +191,9 @@ func RegisterDebug(h *server.Hertz, opts ...DebugOption) {
 //	admin := h.Group("/admin")
 //	RegisterDebugGroup(admin, "/debug", "secret-token")
 //
-// token 可省略,省略时不启用鉴权(等同于把 RegisterPprof 的路由经
-// hertz-contrib/pprof 的 RouteRegister 挂到该 group 上——本包没有
-// RegisterPprofWithGroup 这个符号,勿按名索骥,#255)。
+// token 可省略,省略时不启用鉴权(等同于把 pprof 路由经 hertz-contrib/pprof
+// 的 RouteRegister 挂到该 group 上——本包没有 RegisterPprofWithGroup
+// 这个符号,勿按名索骥,#255)。
 func RegisterDebugGroup(g *route.RouterGroup, prefix string, token ...string) {
 	cfg := &debugConfig{Prefix: prefix}
 	if len(token) > 0 && token[0] != "" {

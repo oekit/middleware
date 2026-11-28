@@ -27,12 +27,11 @@ func getRouteList(h *server.Hertz) []string {
 	return out
 }
 
-func TestRegisterPprof_DefaultPrefix(t *testing.T) {
+// TestRegisterDebug_DefaultPrefix 迁移自原 RegisterPprof 测试（该面已删除）：
+// 缺省配置在 PprofDefaultPrefix 下注册 11 个 pprof 端点（无鉴权无 fgprof）。
+func TestRegisterDebug_DefaultPrefix(t *testing.T) {
 	h := newTestHertzForPprof()
-	info := RegisterPprof(h)
-	if info.Prefix != PprofDefaultPrefix {
-		t.Fatalf("expected default prefix %q, got %q", PprofDefaultPrefix, info.Prefix)
-	}
+	RegisterDebug(h)
 	routes := getRouteList(h)
 	want := []string{
 		"GET /debug/pprof/",
@@ -49,25 +48,17 @@ func TestRegisterPprof_DefaultPrefix(t *testing.T) {
 		"GET /debug/pprof/threadcreate",
 	}
 	for _, w := range want {
-		found := false
-		for _, got := range routes {
-			if got == w {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if !hasRoute(routes, w) {
 			t.Errorf("expected route %q in %v", w, routes)
 		}
 	}
 }
 
-func TestRegisterPprof_CustomPrefix(t *testing.T) {
+// TestRegisterDebug_CustomPrefix 迁移自原 RegisterPprof 测试：自定义前缀
+// 只在新前缀下注册，默认前缀路径不出现。
+func TestRegisterDebug_CustomPrefix(t *testing.T) {
 	h := newTestHertzForPprof()
-	info := RegisterPprof(h, WithPprofPrefix("/internal/pprof"))
-	if info.Prefix != "/internal/pprof" {
-		t.Fatalf("expected custom prefix %q, got %q", "/internal/pprof", info.Prefix)
-	}
+	RegisterDebug(h, WithDebugPrefix("/internal/pprof"))
 	routes := getRouteList(h)
 	// 默认前缀下不应再注册
 	for _, r := range routes {
@@ -76,24 +67,19 @@ func TestRegisterPprof_CustomPrefix(t *testing.T) {
 		}
 	}
 	// 自定义前缀下应该注册索引路径
-	found := false
-	for _, r := range routes {
-		if r == "GET /internal/pprof/" {
-			found = true
-			break
-		}
-	}
-	if !found {
+	if !hasRoute(routes, "GET /internal/pprof/") {
 		t.Errorf("expected custom GET / route, got routes %v", routes)
 	}
 }
 
-func TestRegisterPprof_EmptyPrefixFallsBackToDefault(t *testing.T) {
+// TestRegisterDebug_EmptyPrefixFallsBackToDefault 迁移自原 RegisterPprof
+// 测试：空字符串不应该把 prefix 清成空字符串，回退默认前缀。
+func TestRegisterDebug_EmptyPrefixFallsBackToDefault(t *testing.T) {
 	h := newTestHertzForPprof()
-	// 空字符串不应该把 prefix 清成空字符串
-	info := RegisterPprof(h, WithPprofPrefix(""))
-	if info.Prefix != PprofDefaultPrefix {
-		t.Fatalf("expected default prefix on empty override, got %q", info.Prefix)
+	RegisterDebug(h, WithDebugPrefix(""))
+	routes := getRouteList(h)
+	if !hasRoute(routes, "GET "+PprofDefaultPrefix+"/") {
+		t.Fatalf("expected default prefix route on empty override, got routes %v", routes)
 	}
 }
 

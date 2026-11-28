@@ -8,7 +8,6 @@ import (
 	"net/url"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/cloudwego/hertz/pkg/app"
@@ -20,15 +19,6 @@ const (
 	defaultCacheExpiration = time.Minute
 	defaultCachePrefix     = "ekit"
 )
-
-// cacheState 是 GlobalCache 的全局单例状态（历史 Cache 行为，已废弃）。
-// 新代码使用 Cache——每次调用独立构造，状态收在调用闭包里。
-type cacheState struct {
-	mu      sync.Mutex
-	handler app.HandlerFunc
-}
-
-var globalCacheState cacheState
 
 // cacheOptions 是 Cache 的配置集合,通过函数选项累积。
 type cacheOptions struct {
@@ -175,7 +165,6 @@ func WithCacheIdentityHeaders(names ...string) CacheOption {
 //
 // 每次调用返回独立实例：store/prefix/expiration/strategy 全部收在本次调用
 // 的闭包里，多个路由组可分别配 Redis/内存/不同 prefix/TTL，互不串扰。
-// 历史全局单例形态保留为 GlobalCache（Deprecated），新代码不要使用。
 //
 // 官方依据:https://www.cloudwego.io/zh/docs/hertz/tutorials/third-party/middleware/cache/
 // (上游 strategy 返回 false 时 c.Next(ctx) 直接放行 — 非 GET 走同一通道)
@@ -207,31 +196,6 @@ func Cache(opts ...CacheOption) app.HandlerFunc {
 		}
 		mw(ctx, c)
 	}
-}
-
-// GlobalCache 是历史全局单例形态的缓存中间件（原 Cache 行为），已废弃。
-//
-// Deprecated: 使用 Cache。Cache 每次调用返回独立实例，多路由组可分别配
-// store/prefix/TTL/strategy。GlobalCache 仅用于兼容「进程内只允许一个缓存
-// 实例」的存量装配：
-//
-//   - 首次调用构造全局实例（options 生效）；
-//   - 后续调用不带 option：返回同一 handler；
-//   - 后续调用带**任何** option：panic——全局实例已冻结，option 无法生效。
-//     旧实现静默忽略并告警，多路由组配不同 Redis/prefix 时第二组会错用
-//     第一组配置且无错误信号（#300）。
-func GlobalCache(opts ...CacheOption) app.HandlerFunc {
-	globalCacheState.mu.Lock()
-	defer globalCacheState.mu.Unlock()
-	if globalCacheState.handler != nil {
-		if len(opts) > 0 {
-			panic("contrib.GlobalCache: global cache already built; options on later calls cannot take effect (use Cache for per-call instances)")
-		}
-		return globalCacheState.handler
-	}
-	handler := Cache(opts...)
-	globalCacheState.handler = handler
-	return handler
 }
 
 // resolveCacheOptions 应用 option 与缺省值，返回每次调用独立的配置副本。
