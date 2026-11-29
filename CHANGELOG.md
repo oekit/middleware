@@ -1,5 +1,11 @@
 
 
+## [v0.24.0] — 2026-11-29
+
+- refactor(contrib)!: 删除死 API 面 GlobalCache 与 RegisterPprof（#329）——0 生产调用方；GlobalCache→Cache（每次调用独立实例，#300 形态）、RegisterPprof→RegisterDebug（公网部署口径）。另含 fix(chainmw): Recovery 返回错误路径改 errors.As 并覆盖 async/pkg 收编载体（#331）——%w 包装/多载体流经链时零上报的真缺陷修复（PR #332，回归测试修复前必红）。
+
+关联问题单：middleware#329。
+
 ## [v0.23.1] — 2026-11-23
 
 - build: 依赖地板对齐（矩阵地板波次）——新地板：github.com/oekit/pkg v0.60.0 。零行为变化；已发布产物的 go.mod 地板此前滞后于矩阵登记版本，本版把新地板焊进已发布产物。
