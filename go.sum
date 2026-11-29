@@ -363,8 +363,8 @@ github.com/nats-io/nuid v1.0.1/go.mod h1:19wcPz3Ph3q0Jbyiqsd0kePYG7A95tJPxeL+1OS
 github.com/nxadm/tail v1.4.8 h1:nPr65rt6Y5JFSKQO7qToXr7pePgD6Gwiw05lkbyAQTE=
 github.com/nxadm/tail v1.4.8/go.mod h1:+ncqLTQzXmGhMZNUePPaPqPvBxHAIsmXswZKocGu+AU=
 github.com/nyaruka/phonenumbers v1.0.55/go.mod h1:sDaTZ/KPX5f8qyV9qN+hIm+4ZBARJrupC6LuhshJq1U=
-github.com/oekit/authx v0.15.1-0.20261129153225-ac3e4c242eb4 h1:q/Ag0tAJAQ0DX54BwNrN1Z2EJfztVm3FRJXdgC74/14=
-github.com/oekit/authx v0.15.1-0.20261129153225-ac3e4c242eb4/go.mod h1:qIU0shVcwlP9iR5MhBdAM3k9rnZU2WWUIq9FATrduIc=
+github.com/oekit/authx v0.16.0 h1:XZMy9CEjDq0Xqx0/2N47iyKCAol4ZJIUBrnbBFDet2E=
+github.com/oekit/authx v0.16.0/go.mod h1:qIU0shVcwlP9iR5MhBdAM3k9rnZU2WWUIq9FATrduIc=
 github.com/oekit/concurrency v0.41.0 h1:UaPSTiYZPgl7piOLCH9XAGUpkCwXCrXOGW2EpShdzwg=
 github.com/oekit/concurrency v0.41.0/go.mod h1:sWISMlH/LWDiheGaS6Aee+Gh0Gas3FJpxE/rtxac3sU=
 github.com/oekit/core v0.19.0 h1:BCATGYKIy+3+UqvmV2DmGrb5YMEihu9Rnm5qtrBYzxQ=
