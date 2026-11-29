@@ -1,10 +1,11 @@
 
 
-## [Unreleased]
+## [v0.25.0] — 2026-11-30
 
-- feat(auth)（#342，2026-11-28 治理审计 §4.1）：接入 authx/identity 协议中立身份契约（authx#269 已合入）——authx 生态实现免手搓桥接：`NewAuthxAuthorizer(ax)`/`NewAuthxTokenVerifier(ax)` RequestContext 摘取壳（nil 构造期 panic fail-fast）+ `WithAuthxAuthorizer`/`WithAuthxTokenVerifier` BearerTokenOption 糖（与 WithBearerToken/WithTokenVerifier 的「凭证校验单源」互斥口径不变）+ `Subject.Authx()`/`SubjectFromAuthx` 双向投影（身份与传输面在契约层分离：Method/Path 走 identity.RequestInfo 通道，不进中立身份结构）。新增矩阵内依赖 `github.com/oekit/authx`（分层自底向上：authx 不感知 middleware/hertz）。存量 `mw.Subject`/`mw.Authorizer`/`mw.TokenVerifier`/`TokenVerifierFunc`/`SubjectExtractor` 等导出签名与行为零变更（**非 breaking**）；**行为注记**：`mw.ErrInvalidToken`/`mw.ErrForbidden` 改为 identity 哨兵的**同值别名**——authx 实现返回的 401/403 语义被 errors.Is 零翻译识别，判定面不受影响、响应体文案不变（401 "unauthorized" / 403 "forbidden"），唯一可观测变化是哨兵消息文本（"mw: invalid token"/"mw: forbidden" → "identity: invalid token"/"identity: forbidden"），按哨兵消息文本匹配的日志/告警口径需同步（errors.Is 判定不受影响）。
+- feat(authx): 新增 authx 中立身份契约适配层（#342，PR #343）——NewAuthxAuthorizer/NewAuthxTokenVerifier 适配壳（RequestContext 摘取 → authx/identity 契约，401/403/500 分型与 mw 同口径）+ WithAuthxAuthorizer/WithAuthxTokenVerifier BearerTokenOption 糖 + Subject.Authx()/SubjectFromAuthx 双向投影 + ErrInvalidToken/ErrForbidden 哨兵同值别名（errors.Is 零翻译）。存量 Subject/Authorizer/TokenVerifier 导出签名零变更（additive）；唯一可观测变化：两哨兵消息文本改由 identity 契约发出（mw: → identity: 前缀，errors.Is 判定与响应体不受影响）。authx 地板随迁 v0.16.0（identity 契约包）。
 
 关联问题单：middleware#342。
+
 
 ## [v0.24.0] — 2026-11-29
 
