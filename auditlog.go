@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"maps"
-	"net"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -16,6 +15,7 @@ import (
 	"github.com/oekit/concurrency/async"
 	"github.com/oekit/logx"
 	"github.com/oekit/middleware/hmw"
+	"github.com/oekit/pkg/convert"
 	"github.com/oekit/pkg/errors"
 	"github.com/oekit/pkg/pathx"
 )
@@ -566,11 +566,7 @@ func auditEventOf(ctx context.Context, c *app.RequestContext, cfg *auditConfig, 
 // （不读任何转发头，X-Forwarded-For 客户端可控——#83/#136 同一安全 stance）。
 // 解析失败（畸形 RemoteAddr）原样保留全串，不静默丢维。
 func defaultAuditClientIP(c *app.RequestContext) string {
-	addr := c.RemoteAddr().String()
-	if host, _, err := net.SplitHostPort(addr); err == nil {
-		return host
-	}
-	return addr
+	return convert.HostOnly(c.RemoteAddr().String())
 }
 
 // emit 交付审计事件：无 sink 时写内建结构化日志（message "audit"，

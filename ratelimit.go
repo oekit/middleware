@@ -4,13 +4,13 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"net"
 	"path/filepath"
 	"strconv"
 	"time"
 
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/oekit/concurrency/ratelimit"
+	"github.com/oekit/pkg/convert"
 	"github.com/oekit/pkg/pathx"
 	"golang.org/x/time/rate"
 )
@@ -304,10 +304,19 @@ func peekRemainingTokens(keyed *ratelimit.KeyedLimiter, key string) (int, bool) 
 	return n, true
 }
 
-// setRateLimitRejectHeaders 写拒绝响应头。Retry-After 按 delay-seconds 口径
-// 向上取整、下限 1（0 会被客户端解读为「立即重试」，与被拒语义矛盾）；
-// X-RateLimit-Reset 为配额恢复时刻（Unix 秒）。数字来自 TokenBucket 的
-// RetryAfter() 不消耗令牌探测出口。
+// SetRateLimitRejectHeaders 写限流拒绝响应头。Retry-After 按 delay-seconds
+// 口径向上取整、下限 1（0 会被客户端解读为「立即重试」，与被拒语义矛盾）；
+// X-RateLimit-Reset 为配额恢复时刻（Unix 秒）。
+//
+// 导出面（middleware#347，2026-11-30 深挖审计收编）：此前 hertz/governance
+// 因本函数未导出而同构本地化了一份逐字副本（sim 1.00 实锤，两套拒绝响应
+// 头口径漂移温床）——hertz 已依赖本仓，导出后其副本退役。
+func SetRateLimitRejectHeaders(c *app.RequestContext, retryAfter time.Duration) {
+	setRateLimitRejectHeaders(c, retryAfter)
+}
+
+// setRateLimitRejectHeaders 写拒绝响应头（SetRateLimitRejectHeaders 的实现，
+// 数字来自 TokenBucket 的 RetryAfter() 不消耗令牌探测出口）。
 func setRateLimitRejectHeaders(c *app.RequestContext, retryAfter time.Duration) {
 	seconds := int(math.Ceil(retryAfter.Seconds()))
 	if seconds < 1 {
@@ -328,10 +337,8 @@ func defaultIPKey(c *app.RequestContext) string {
 }
 
 // hostOnly 从 "host:port" 拆出 host；无端口地址（unix socket/零值）原样返回。
+// 单源委托 convert.HostOnly（middleware#347：本仓命名版 + auditlog 内联版 +
+// pkg/convert 私有版三份同型归一）。
 func hostOnly(addr string) string {
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
-		return addr
-	}
-	return host
+	return convert.HostOnly(addr)
 }
