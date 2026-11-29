@@ -1,5 +1,11 @@
 
 
+## [Unreleased]
+
+- feat(auth)（#342，2026-11-28 治理审计 §4.1）：接入 authx/identity 协议中立身份契约（authx#269 已合入）——authx 生态实现免手搓桥接：`NewAuthxAuthorizer(ax)`/`NewAuthxTokenVerifier(ax)` RequestContext 摘取壳（nil 构造期 panic fail-fast）+ `WithAuthxAuthorizer`/`WithAuthxTokenVerifier` BearerTokenOption 糖（与 WithBearerToken/WithTokenVerifier 的「凭证校验单源」互斥口径不变）+ `Subject.Authx()`/`SubjectFromAuthx` 双向投影（身份与传输面在契约层分离：Method/Path 走 identity.RequestInfo 通道，不进中立身份结构）。新增矩阵内依赖 `github.com/oekit/authx`（分层自底向上：authx 不感知 middleware/hertz）。存量 `mw.Subject`/`mw.Authorizer`/`mw.TokenVerifier`/`TokenVerifierFunc`/`SubjectExtractor` 等导出签名与行为零变更（**非 breaking**）；**行为注记**：`mw.ErrInvalidToken`/`mw.ErrForbidden` 改为 identity 哨兵的**同值别名**——authx 实现返回的 401/403 语义被 errors.Is 零翻译识别，判定面不受影响、响应体文案不变（401 "unauthorized" / 403 "forbidden"），唯一可观测变化是哨兵消息文本（"mw: invalid token"/"mw: forbidden" → "identity: invalid token"/"identity: forbidden"），按哨兵消息文本匹配的日志/告警口径需同步（errors.Is 判定不受影响）。
+
+关联问题单：middleware#342。
+
 ## [v0.24.0] — 2026-11-29
 
 - refactor(contrib)!: 删除死 API 面 GlobalCache 与 RegisterPprof（#329）——0 生产调用方；GlobalCache→Cache（每次调用独立实例，#300 形态）、RegisterPprof→RegisterDebug（公网部署口径）。另含 fix(chainmw): Recovery 返回错误路径改 errors.As 并覆盖 async/pkg 收编载体（#331）——%w 包装/多载体流经链时零上报的真缺陷修复（PR #332，回归测试修复前必红）。

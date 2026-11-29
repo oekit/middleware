@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/cloudwego/hertz/pkg/app"
+	"github.com/oekit/authx/identity"
 	"github.com/oekit/logx"
 )
 
@@ -16,16 +17,31 @@ var authLog = logx.Delegating("middleware-auth")
 // ErrInvalidToken 表示凭证无效（401）。TokenVerifier 返回它（含经
 // fmt.Errorf("...: %w", mw.ErrInvalidToken) 包装）时，BearerTokenAuth
 // 按「静态 token 不匹配」同语义回 401。
-var ErrInvalidToken = errors.New("mw: invalid token")
+//
+// #342 起是 identity.ErrInvalidToken 的**同值别名**：authx 实现返回 identity
+// 哨兵（authx/identity 契约见其包文档），mw 侧 errors.Is 直接命中——两条
+// 身份栈的错误语义零翻译。唯一可观测变化是哨兵消息文本（原 "mw: invalid
+// token"，现 "identity: invalid token"）：errors.Is 判定不受影响，哨兵消息
+// 本就不进响应体（401 响应文案恒为 "unauthorized"）。
+var ErrInvalidToken = identity.ErrInvalidToken
 
 // ErrForbidden 表示凭证本身有效、但该主体无权使用它（403）。TokenVerifier
 // 用它在认证阶段直接表达「已识别身份但拒绝接入」，与 Authorizer 的
 // 403 语义一致。
-var ErrForbidden = errors.New("mw: forbidden")
+//
+// #342 起是 identity.ErrForbidden 的同值别名（同 ErrInvalidToken 的打通
+// 逻辑；消息文本 "mw: forbidden" → "identity: forbidden"，403 响应文案
+// 恒为 "forbidden"，不受影响）。
+var ErrForbidden = identity.ErrForbidden
 
 // Subject 描述当前请求的认证主体,供 Authorizer 决策。
 // 默认 UserID 为空(纯 BearerToken 模式不解析),业务可借 WithAuthSubjectExtractor
 // 从 JWT claims 填充。
+//
+// 协议中立投影：Authx() 把本结构转成 authx/identity.Subject（#342，身份与
+// 传输面在契约层分离——Method/Path 走 identity.RequestInfo 通道）；反向转换
+// 用 SubjectFromAuthx。authx 生态实现经 NewAuthxAuthorizer / NewAuthxToken-
+// Verifier 接入本包接口，不再手搬 Claims。
 type Subject struct {
 	// UserID 用户唯一标识(由 SubjectExtractor 填充;默认为空——X-User-Id
 	// 是客户端完全可控的请求头,v0.28.1 起默认不再读取,需要时用
@@ -60,6 +76,10 @@ type Subject struct {
 //	))
 //
 // 官方依据:https://www.cloudwego.io/zh/docs/hertz/tutorials/third-party/middleware/casbin/
+//
+// #342 起 authx 侧实现免手搓桥接：实现协议中立的 authx/identity.Authorizer
+// 后经 NewAuthxAuthorizer（或 WithAuthxAuthorizer 糖）接入，本接口的 hertz
+// 绑定签名保持不变（存量 casbin adapter 零迁移）。
 type Authorizer interface {
 	Authorize(ctx context.Context, c *app.RequestContext, sub Subject) (bool, error)
 }
@@ -93,6 +113,10 @@ type SubjectExtractor func(c *app.RequestContext) Subject
 // verifier 模式不调用 SubjectExtractor：主体唯一来源是 Verify 的返回值，
 // 已校验身份不得被客户端可控请求头二次改写。需要结合请求上下文判定的
 // verifier 可直接读 c（例如 mTLS 对端证书、转发头）。
+//
+// #342 起 authx 侧实现免手搓桥接：实现协议中立的 authx/identity.TokenVerifier
+// 后经 NewAuthxTokenVerifier（或 WithAuthxTokenVerifier 糖）接入；identity
+// 哨兵与 mw.ErrInvalidToken/mw.ErrForbidden 同值，401/403 分型零翻译。
 type TokenVerifier interface {
 	Verify(ctx context.Context, c *app.RequestContext, token string) (Subject, error)
 }
