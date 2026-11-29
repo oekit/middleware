@@ -185,7 +185,7 @@ func TestRateLimitMiddlewareWithLimiter_WorksWithCallerLimiter(t *testing.T) {
 	keyed := ratelimit.NewKeyedLimiter(func() ratelimit.Limiter {
 		return ratelimit.NewTokenBucket(100, 1)
 	}, 10*time.Minute)
-	defer keyed.Close() // 调用方负责生命周期
+	defer func() { _ = keyed.Close(context.Background()) }() // 调用方负责生命周期（concurrency v0.42.0 Close(ctx) 契约）
 
 	h := RateLimitMiddlewareWithLimiter(keyed)
 
@@ -201,7 +201,7 @@ func TestRateLimitMiddlewareWithLimiter_BlocksOverLimit(t *testing.T) {
 	keyed := ratelimit.NewKeyedLimiter(func() ratelimit.Limiter {
 		return ratelimit.NewTokenBucket(rate.Limit(1), 1)
 	}, time.Minute)
-	defer keyed.Close()
+	defer func() { _ = keyed.Close(context.Background()) }()
 
 	h := RateLimitMiddlewareWithLimiter(keyed, WithRateLimitKeyFunc(func(*app.RequestContext) string {
 		return "client-a"
@@ -458,7 +458,7 @@ func TestRateLimitMiddlewareWithLimiter_Headers_QuotaExit(t *testing.T) {
 	keyed := ratelimit.NewKeyedLimiter(func() ratelimit.Limiter {
 		return ratelimit.NewTokenBucket(rate.Limit(0.000001), 1)
 	}, time.Minute)
-	defer keyed.Close()
+	defer func() { _ = keyed.Close(context.Background()) }()
 
 	h := RateLimitMiddlewareWithLimiter(keyed,
 		WithRateLimitKeyFunc(func(*app.RequestContext) string { return "k" }),
@@ -491,7 +491,7 @@ func TestRateLimitMiddlewareWithLimiter_Headers_NoQuotaExit(t *testing.T) {
 	keyed := ratelimit.NewKeyedLimiter(func() ratelimit.Limiter {
 		return plainLimiter{}
 	}, time.Minute)
-	defer keyed.Close()
+	defer func() { _ = keyed.Close(context.Background()) }()
 
 	h := RateLimitMiddlewareWithLimiter(keyed, WithRateLimitHeaders(true))
 
