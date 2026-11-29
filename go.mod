@@ -21,10 +21,11 @@ require (
 	github.com/hertz-contrib/sessions v1.0.3
 	github.com/larksuite/oapi-sdk-go/v3 v3.13.0
 	github.com/oekit/concurrency v0.41.0
+	github.com/oekit/core/transport/hertzbridge v0.1.0
 	github.com/oekit/logx v0.13.0
 	github.com/oekit/metrics v0.4.3
 	github.com/oekit/registry v0.8.4
-	github.com/oekit/tracing v0.4.9
+	github.com/oekit/tracing v0.5.0
 	github.com/prometheus/client_golang v1.25.0
 	github.com/swaggo/http-swagger v1.3.4
 	golang.org/x/crypto v0.59.0
@@ -78,7 +79,7 @@ require (
 	github.com/jellydator/ttlcache/v2 v2.11.1 // indirect
 	github.com/klauspost/cpuid/v2 v2.2.10 // indirect
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
-	github.com/oekit/core v0.18.0
+	github.com/oekit/core v0.19.0
 	github.com/oekit/pkg v0.62.0
 	github.com/pkg/errors v0.9.1 // indirect
 	github.com/prometheus/client_model v0.6.3 // indirect
