@@ -1,5 +1,9 @@
 
 
+## [v0.26.0] — 2026-11-30
+
+- - feat: 导出 `SetRateLimitRejectHeaders`（middleware#347，2026-11-30 深挖审计主发现 sim 1.00）——hertz/governance 因本函数未导出而同构本地化的逐字副本退役，限流拒绝响应头口径归一；hostOnly 两处改 `convert.HostOnly` 委托（pkg#628 三份同型归一）。连带地板波：core v0.21.0（scalar-sink）/ pkg v0.65.0 / concurrency v0.42.0（Close(ctx) 契约，测试面三处随迁）/ logx v0.14.0 / registry v0.10.0。
+
 ## [v0.25.0] — 2026-11-30
 
 - feat(authx): 新增 authx 中立身份契约适配层（#342，PR #343）——NewAuthxAuthorizer/NewAuthxTokenVerifier 适配壳（RequestContext 摘取 → authx/identity 契约，401/403/500 分型与 mw 同口径）+ WithAuthxAuthorizer/WithAuthxTokenVerifier BearerTokenOption 糖 + Subject.Authx()/SubjectFromAuthx 双向投影 + ErrInvalidToken/ErrForbidden 哨兵同值别名（errors.Is 零翻译）。存量 Subject/Authorizer/TokenVerifier 导出签名零变更（additive）；唯一可观测变化：两哨兵消息文本改由 identity 契约发出（mw: → identity: 前缀，errors.Is 判定与响应体不受影响）。authx 地板随迁 v0.16.0（identity 契约包）。
