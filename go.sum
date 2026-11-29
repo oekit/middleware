@@ -365,8 +365,8 @@ github.com/oekit/concurrency v0.41.0 h1:UaPSTiYZPgl7piOLCH9XAGUpkCwXCrXOGW2EpShd
 github.com/oekit/concurrency v0.41.0/go.mod h1:sWISMlH/LWDiheGaS6Aee+Gh0Gas3FJpxE/rtxac3sU=
 github.com/oekit/core v0.19.0 h1:BCATGYKIy+3+UqvmV2DmGrb5YMEihu9Rnm5qtrBYzxQ=
 github.com/oekit/core v0.19.0/go.mod h1:ZP8x4VHUUVyJ/PKpo4qeEwqAaxrJTxXd+VJwooHDmc8=
-github.com/oekit/core/transport/hertzbridge v0.1.0 h1:Mhf8plcE6jhjH13bdCH9nwoE3u+cwpn5fEHbPhG0Ayc=
-github.com/oekit/core/transport/hertzbridge v0.1.0/go.mod h1:0oqLHAXDQFLU7xoWMYB6ql/DS2mjbT5pu/GCfNp2joM=
+github.com/oekit/core/transport/hertzbridge v0.1.1 h1:6zFAGr5m4f6xgLpFFSPStDhXlmhn1sk2WOTsuISa/Mc=
+github.com/oekit/core/transport/hertzbridge v0.1.1/go.mod h1:ivfJoeQxjE/XP74JHrL+LAvIQBr6PvKbx9QQP2QMZ7o=
 github.com/oekit/logx v0.13.0 h1:SSX7DCTvy1DZxRwYXfcKSuPFE5mGfOSWc5nCQNRy1mc=
 github.com/oekit/logx v0.13.0/go.mod h1:aIxiaegg9jzyvXhGXNcjq7ljAdVC2ERUCHqGN+thui0=
 github.com/oekit/metrics v0.4.3 h1:DVrZ4tf6FP0bGu1ujIZq0jolI4pGTtHsTfC7WvEOesk=
