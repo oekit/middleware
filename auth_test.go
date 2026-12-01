@@ -15,6 +15,7 @@ import (
 	"github.com/cloudwego/hertz/pkg/common/ut"
 	"github.com/cloudwego/hertz/pkg/protocol/consts"
 	"github.com/cloudwego/hertz/pkg/route"
+	"github.com/oekit/logx"
 )
 
 const testBearerToken = "test-bearer-token-12345"
@@ -972,4 +973,188 @@ func TestBearerTokenAuth_TolerantStillRequiresCredential(t *testing.T) {
 		}
 	}()
 	_ = BearerTokenAuth(WithAuthTolerant())
+}
+
+// verifyLogCapture 捕获 authLog 输出的最小 Logger 实现（与
+// accesslog_silent_test.go 的 accessLogCapture 同构，认证面自持一份）：
+// 中#3 的「后端故障必须打 Error 日志」契约需要抓日志面断言。
+type verifyLogCapture struct {
+	entries []string
+}
+
+func (c *verifyLogCapture) rec(level, msg string, kvs []any) {
+	var sb strings.Builder
+	sb.WriteString(level + " " + msg)
+	for i := 0; i+1 < len(kvs); i += 2 {
+		fmt.Fprintf(&sb, " %v=%v", kvs[i], kvs[i+1])
+	}
+	c.entries = append(c.entries, sb.String())
+}
+
+func (c *verifyLogCapture) text() string { return strings.Join(c.entries, "\n") }
+
+func (c *verifyLogCapture) hasErrLog() bool {
+	for _, e := range c.entries {
+		if strings.HasPrefix(e, "ERROR token verifier error") {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *verifyLogCapture) Debug(msg string, kvs ...any) { c.rec("DEBUG", msg, kvs) }
+func (c *verifyLogCapture) Info(msg string, kvs ...any)  { c.rec("INFO", msg, kvs) }
+func (c *verifyLogCapture) Warn(msg string, kvs ...any)  { c.rec("WARN", msg, kvs) }
+func (c *verifyLogCapture) Error(msg string, kvs ...any) { c.rec("ERROR", msg, kvs) }
+func (c *verifyLogCapture) Debugf(format string, args ...any) {
+	c.rec("DEBUG", fmt.Sprintf(format, args...), nil)
+}
+func (c *verifyLogCapture) Infof(format string, args ...any) {
+	c.rec("INFO", fmt.Sprintf(format, args...), nil)
+}
+func (c *verifyLogCapture) Warnf(format string, args ...any) {
+	c.rec("WARN", fmt.Sprintf(format, args...), nil)
+}
+func (c *verifyLogCapture) Errorf(format string, args ...any) {
+	c.rec("ERROR", fmt.Sprintf(format, args...), nil)
+}
+func (c *verifyLogCapture) CtxDebug(_ context.Context, msg string, kvs ...any) {
+	c.rec("DEBUG", msg, kvs)
+}
+func (c *verifyLogCapture) CtxInfo(_ context.Context, msg string, kvs ...any) {
+	c.rec("INFO", msg, kvs)
+}
+func (c *verifyLogCapture) CtxWarn(_ context.Context, msg string, kvs ...any) {
+	c.rec("WARN", msg, kvs)
+}
+func (c *verifyLogCapture) CtxError(_ context.Context, msg string, kvs ...any) {
+	c.rec("ERROR", msg, kvs)
+}
+func (c *verifyLogCapture) CtxDebugf(_ context.Context, format string, args ...any) {
+	c.rec("DEBUG", fmt.Sprintf(format, args...), nil)
+}
+func (c *verifyLogCapture) CtxInfof(_ context.Context, format string, args ...any) {
+	c.rec("INFO", fmt.Sprintf(format, args...), nil)
+}
+func (c *verifyLogCapture) CtxWarnf(_ context.Context, format string, args ...any) {
+	c.rec("WARN", fmt.Sprintf(format, args...), nil)
+}
+func (c *verifyLogCapture) CtxErrorf(_ context.Context, format string, args ...any) {
+	c.rec("ERROR", fmt.Sprintf(format, args...), nil)
+}
+func (c *verifyLogCapture) WithCtx(_ context.Context) logx.Logger { return c }
+func (c *verifyLogCapture) WithService(_ string) logx.Logger      { return c }
+func (c *verifyLogCapture) WithAttrs(_ ...logx.Attr) logx.Logger  { return c }
+func (c *verifyLogCapture) WithGroup(_ string) logx.Logger        { return c }
+func (c *verifyLogCapture) SetLevel(_ logx.Level)                 {}
+
+// swapAuthLog 把 authLog 换成捕获实现，返回还原函数（defer 调用）。
+func swapAuthLog(cap *verifyLogCapture) func() {
+	orig := authLog
+	authLog = cap
+	return func() { authLog = orig }
+}
+
+// TestBearerTokenAuth_Verifier_StatusCoderFaultLogged 中#3：状态码面 >=500
+// 的自定义错误（IdP 不可用 503 形态）同属校验后端故障——响应体正确（5xx +
+// 标准原因短语）之外必须打 Error 日志，TokenVerifier「后端故障 5xx + Error
+// 日志」契约对状态码面不再失守；<500 状态码面维持客户端错误零日志；
+// 未分类错误的哨兵兜底 500 + Error 日志历史行为照旧。错误文本任何形态都
+// 不进响应体（细节面的唯一入口是哨兵 %w 包装契约）。
+func TestBearerTokenAuth_Verifier_StatusCoderFaultLogged(t *testing.T) {
+	cases := []struct {
+		name       string
+		err        error
+		wantCode   int
+		wantBody   string
+		wantErrLog bool
+	}{
+		{
+			name:       "503 status coder faults with Error log",
+			err:        &statusCoderError{status: 503, msg: "idp unavailable"},
+			wantCode:   503,
+			wantBody:   "service unavailable",
+			wantErrLog: true,
+		},
+		{
+			name:       "502 status coder faults too",
+			err:        &statusCoderError{status: 502, msg: "idp bad gateway"},
+			wantCode:   502,
+			wantBody:   "bad gateway",
+			wantErrLog: true,
+		},
+		{
+			name:       "4xx status coder stays silent client error",
+			err:        &statusCoderError{status: 400, msg: "malformed jwt structure"},
+			wantCode:   400,
+			wantBody:   "bad request",
+			wantErrLog: false,
+		},
+		{
+			name:       "unclassified error keeps legacy 500 + log",
+			err:        errors.New("idp dial timeout"),
+			wantCode:   500,
+			wantBody:   "authentication error",
+			wantErrLog: true,
+		},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			logCap := &verifyLogCapture{}
+			restore := swapAuthLog(logCap)
+			defer restore()
+			v := &fakeTokenVerifier{err: tt.err}
+			c := buildCtx("dynamic-token")
+			runBearerAuth(t, c, WithTokenVerifier(v))
+			assert.DeepEqual(t, tt.wantCode, c.Response.StatusCode())
+			body := string(c.Response.Body())
+			if !strings.Contains(body, tt.wantBody) {
+				t.Errorf("body = %s, want contains %q", body, tt.wantBody)
+			}
+			if strings.Contains(body, tt.err.Error()) {
+				t.Errorf("body = %s, error text must not leak into response", body)
+			}
+			if got := logCap.hasErrLog(); got != tt.wantErrLog {
+				t.Errorf("CtxError = %v, want %v; log:\n%s", got, tt.wantErrLog, logCap.text())
+			}
+		})
+	}
+}
+
+// TestBearerTokenAuth_Verifier_ZeroStatusCodeFallsBackToSentinel 两侧契约的
+// 消费侧（pkg BizError StatusCode doc：HTTPCode=0 =「未指定」显式信号）：
+// StatusCode 面 <=0 不直接当 HTTP 状态码写出——落哨兵分型，与未实现该接口
+// 的错误同路径（0 值 + 哨兵 %w → 401/403 + 细节；0 值裸错误 → 500 故障）。
+func TestBearerTokenAuth_Verifier_ZeroStatusCodeFallsBackToSentinel(t *testing.T) {
+	cases := []struct {
+		name     string
+		err      error
+		wantCode int
+		wantBody string
+	}{
+		{
+			name:     "zero status with sentinel unwrap falls to sentinel typing",
+			err:      &sentinelStatusErr{status: 0, msg: "expired: identity: invalid token"},
+			wantCode: consts.StatusUnauthorized,
+			wantBody: "expired",
+		},
+		{
+			name:     "zero status without sentinel falls to 500 fault",
+			err:      &statusCoderError{status: 0, msg: "broken status coder"},
+			wantCode: consts.StatusInternalServerError,
+			wantBody: "authentication error",
+		},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			v := &fakeTokenVerifier{err: tt.err}
+			c := buildCtx("dynamic-token")
+			runBearerAuth(t, c, WithTokenVerifier(v))
+			assert.DeepEqual(t, tt.wantCode, c.Response.StatusCode())
+			body := string(c.Response.Body())
+			if !strings.Contains(body, tt.wantBody) {
+				t.Errorf("body = %s, want contains %q", body, tt.wantBody)
+			}
+		})
+	}
 }

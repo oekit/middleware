@@ -393,15 +393,22 @@ func stripTrustHeaders(c *app.RequestContext, n TrustHeaderNames) {
 //	parse := func(ctx context.Context, token string) (mw.Subject, error) {
 //	    claims, err := kitxjwt.ParseSymmetric(token, secret)
 //	    if err != nil {
-//	        return mw.Subject{}, err
+//	        return mw.Subject{}, fmt.Errorf("invalid token: %w", mw.ErrInvalidToken)
 //	    }
 //	    sub := mw.Subject{UserID: claims.Subject, Claims: claims.Extra}
 //	    sub.Roles, _ = claims.Extra["roles"].([]string)
 //	    return sub, nil
 //	}
 //
-// 返回错误即未认证（SmartAuth 401）。返回 Subject 的 Method/Path 由
-// SmartAuth 回填（parse 侧填的同名字段被覆盖——路由信息以请求为准）。
+// 返回错误按 verifier 分型渲染（低#8 起，与 BearerTokenAuth 共用同一渲染
+// 单点 renderVerifyError）：哨兵 %w 包装（ErrInvalidToken → 401 /
+// ErrForbidden → 403）透传细节文本；实现 StatusCode() int 的错误渲染其
+// 状态码（>=500 视为校验后端故障打 Error 日志；<=0 视为「未指定」落哨兵
+// 分型——pkg BizError HTTPCode=0 的两侧契约）；未知错误 → 500 + CtxError
+// （不再伪装 401——kitx/jwt 裸错误须自行按哨兵包装表达「无效令牌」，见上
+// 例）。网关立证失败路径不在本面（信任头立证语义，维持 401 + Warn，非
+// verifier 语义）。返回 Subject 的 Method/Path 由 SmartAuth 回填（parse 侧
+// 填的同名字段被覆盖——路由信息以请求为准）。
 type JWTParseFunc func(ctx context.Context, token string) (Subject, error)
 
 // AuthMode 是 SmartAuth 双模式的切换/组合形态（#169「两模式可配置切换/
@@ -510,7 +517,9 @@ func WithSmartAuthAdminMatcher(fn func(role string) bool) SmartAuthOption {
 //     信任头多值走私）却验不过是可疑流量，同样 401 + Warn（#184 定版，
 //     不再静默降级）；
 //  3. 本地路径：剥信任头后取 Authorization Bearer 交 parse（kitx/jwt 等
-//     校验面），失败 401；
+//     校验面），失败按 verifier 分型渲染（低#8：哨兵 401/403 + 细节透传、
+//     StatusCode 面、未知 500 + Error 日志——与 BearerTokenAuth 同一渲染
+//     单点）；
 //  4. Authorizer（可选）：拒绝 403 / 故障 500；
 //  5. 成功：Subject 注入 ctx（TrustedClaims 同源双写——handler 侧
 //     ClaimsFrom/ClaimsFromRequestContext 零样板读身份），c.Next(ctx)。
@@ -625,7 +634,13 @@ func SmartAuth(parse JWTParseFunc, trust *GatewayTrust, opts ...SmartAuthOption)
 			}
 			s, err := parse(ctx, token)
 			if err != nil {
-				ErrorResp(c, 401, "unauthorized")
+				// parse 失败复用 BearerTokenAuth 的渲染单点 renderVerifyError
+				// （低#8）：此前恒定 401 "unauthorized"，哨兵 %w 细节不透传、
+				// StatusCode 面不探、后端故障不分型——三面与 BearerTokenAuth
+				// （#356/中#3）同口径对齐。注意：网关立证失败路径（上方
+				// VerifyGatewayTrust 分支）维持 401 + Warn 不走本面——那是
+				// 信任头立证语义（错误不来自令牌校验面，非 verifier 语义）。
+				renderVerifyError(ctx, c, path, err)
 				return
 			}
 			sub = s
