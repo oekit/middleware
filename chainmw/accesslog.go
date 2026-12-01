@@ -18,7 +18,6 @@ package chainmw
 import (
 	"context"
 	"fmt"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -190,10 +189,9 @@ func AccessLog(opts ...AccessLogOption) chain.Middleware {
 	// 阈值越界/RateLimit 缺配置 panic 的姿势）：pathx.MatchesPath 宽松档把
 	// filepath.ErrBadPattern 吞成「不匹配」，一个坏 pattern 会让全部跳过判据
 	// 静默失效——「不落日志」的路径恢复落日志（含原始 token 段）且零信号。
-	for _, p := range cfg.skip {
-		if _, err := filepath.Match(p, ""); err != nil {
-			panic(fmt.Sprintf("chainmw.AccessLog: invalid SkipPaths glob pattern %q: %v", p, err))
-		}
+	// glob 预检收编 pathx.ValidateGlob 单源（#161 判据，四处手抄副本收敛）
+	if err := pathx.ValidateGlob(cfg.skip...); err != nil {
+		panic(fmt.Sprintf("chainmw.AccessLog: %v", err))
 	}
 	logger := cfg.logger
 	return func(next chain.Handler) chain.Handler {
