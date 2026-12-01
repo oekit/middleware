@@ -3,6 +3,7 @@ package mw
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/netip"
@@ -704,10 +705,12 @@ func TestSmartAuth_SkipPathStripsHeaders(t *testing.T) {
 	}
 }
 
-// TestSmartAuth_LocalFail401 本地兜底失败（缺 token / parse 报错）→ 401。
+// TestSmartAuth_LocalFail401 本地兜底失败（缺 token / parse 报哨兵无效令牌）
+// → 401。parse 报裸未知错误自低#8 起按后端故障分型 500 + Error 日志，不再
+// 伪装 401（见 TestSmartAuth_ParseErrorThreeFaceMatrix）。
 func TestSmartAuth_LocalFail401(t *testing.T) {
 	trust := GatewayTrust{Secret: []byte("sec")}
-	h := SmartAuth((&parseProbe{err: errFakeInvalid}).parse, &trust)
+	h := SmartAuth((&parseProbe{err: fmt.Errorf("expired: %w", ErrInvalidToken)}).parse, &trust)
 
 	c := newTrustCtx(t, "GET", "/api/users", "203.0.113.7")
 	h(context.Background(), c)
@@ -996,4 +999,94 @@ func gatewaySignature(t *testing.T, trust GatewayTrust, method, uri string, head
 		t.Fatalf("GatewaySign: %v", err)
 	}
 	return sig
+}
+
+// TestSmartAuth_ParseErrorThreeFaceMatrix 低#8：本地 JWT parse 失败路径复用
+// BearerTokenAuth 的渲染单点（renderVerifyError/classifyVerifyError），三面
+// 与 #365 矩阵同口径——哨兵 %w 细节透传（缺口①）、StatusCode 面探测
+// （缺口③；>=500 视为后端故障打 Error 日志，中#3）、未知错误 500 + CtxError
+// （不再恒定 401 把后端故障伪装成客户端错误）。错误文本不进响应体。
+func TestSmartAuth_ParseErrorThreeFaceMatrix(t *testing.T) {
+	trust := GatewayTrust{Secret: []byte("sec")}
+	cases := []struct {
+		name       string
+		err        error
+		wantCode   int
+		wantBody   string
+		notInBody  string
+		wantErrLog bool
+	}{
+		{
+			name:      "wrapped invalid token passes detail",
+			err:       fmt.Errorf("account disabled: %w", ErrInvalidToken),
+			wantCode:  401,
+			wantBody:  "account disabled",
+			notInBody: "identity: invalid token",
+		},
+		{
+			name:      "pure sentinel keeps constant text",
+			err:       ErrInvalidToken,
+			wantCode:  401,
+			wantBody:  "unauthorized",
+			notInBody: "identity: invalid token",
+		},
+		{
+			name:      "wrapped forbidden passes detail",
+			err:       fmt.Errorf("credential rotated, please re-login: %w", ErrForbidden),
+			wantCode:  403,
+			wantBody:  "credential rotated, please re-login",
+			notInBody: "forbidden",
+		},
+		{
+			name:      "status coder face renders its status",
+			err:       &statusCoderError{status: 400, msg: "malformed jwt structure"},
+			wantCode:  400,
+			wantBody:  "bad request",
+			notInBody: "malformed jwt structure",
+		},
+		{
+			name:       "5xx status coder is backend fault with Error log",
+			err:        &statusCoderError{status: 503, msg: "jwt keystore unavailable"},
+			wantCode:   503,
+			wantBody:   "service unavailable",
+			notInBody:  "jwt keystore unavailable",
+			wantErrLog: true,
+		},
+		{
+			name:       "unclassified error becomes 500 fault (no more 401 disguise)",
+			err:        errFakeInvalid,
+			wantCode:   500,
+			wantBody:   "authentication error",
+			notInBody:  "invalid token",
+			wantErrLog: true,
+		},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			// parse 失败走 renderVerifyError 单点，Error 日志出自 authLog
+			// （middleware-auth 组件），非 smartAuthLog。
+			logCap := &verifyLogCapture{}
+			restore := swapAuthLog(logCap)
+			defer restore()
+
+			h := SmartAuth((&parseProbe{err: tt.err}).parse, &trust)
+			c := newTrustCtx(t, "GET", "/api/users", "203.0.113.7",
+				ut.Header{Key: "Authorization", Value: "Bearer bad"},
+			)
+			h(context.Background(), c)
+			if !c.IsAborted() || c.Response.StatusCode() != tt.wantCode {
+				t.Fatalf("status = %d, want %d", c.Response.StatusCode(), tt.wantCode)
+			}
+			body := string(c.Response.Body())
+			if !strings.Contains(body, tt.wantBody) {
+				t.Errorf("body = %s, want contains %q", body, tt.wantBody)
+			}
+			if tt.notInBody != "" && strings.Contains(body, tt.notInBody) {
+				t.Errorf("body = %s, want NOT contains %q", body, tt.notInBody)
+			}
+			if got := logCap.hasErrLog(); got != tt.wantErrLog {
+				t.Errorf("CtxError = %v, want %v; log:\n%s", got, tt.wantErrLog, logCap.text())
+			}
+		})
+	}
 }
