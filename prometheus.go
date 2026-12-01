@@ -3,7 +3,6 @@ package mw
 import (
 	"context"
 	"fmt"
-	"path/filepath"
 	"strconv"
 	"time"
 
@@ -108,10 +107,9 @@ func NewPrometheusMetrics(cfg PrometheusConfig) *PrometheusMetrics {
 	// 构造期预检 SkipPaths glob 语法（#201/#161 同判据 fail-fast）：
 	// pathx.MatchesPath 宽松档把 filepath.ErrBadPattern 吞成「不匹配」，
 	// 一个坏 pattern 让整条豁免判据静默失效、/metrics 自采集复发且零信号。
-	for _, p := range cfg.SkipPaths {
-		if _, err := filepath.Match(p, ""); err != nil {
-			panic(fmt.Sprintf("mw.NewPrometheusMetrics: invalid SkipPaths glob pattern %q: %v", p, err))
-		}
+	// glob 预检收编 pathx.ValidateGlob 单源（#201/#161 判据，四处手抄收敛）
+	if err := pathx.ValidateGlob(cfg.SkipPaths...); err != nil {
+		panic(fmt.Sprintf("mw.NewPrometheusMetrics: %v", err))
 	}
 
 	reg := cfg.Registry

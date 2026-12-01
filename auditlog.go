@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"maps"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -361,8 +360,10 @@ func newAuditConfig(opts ...AuditLogOption) *auditConfig {
 		if strings.TrimSpace(p) == "" {
 			panic(fmt.Sprintf("mw.AuditLogMiddleware: empty audited path glob pattern %q——declare concrete audited paths via WithAuditLogPaths", p))
 		}
-		if _, err := filepath.Match(p, ""); err != nil {
-			panic(fmt.Sprintf("mw.AuditLogMiddleware: invalid audited path glob pattern %q: %v", p, err))
+		// 语法预检收编 pathx.ValidateGlob 单源（#201 判据，四处手抄收敛）；
+		// 空 pattern 拦截（#206）是独立语义判据，保留在上方。
+		if err := pathx.ValidateGlob(p); err != nil {
+			panic(fmt.Sprintf("mw.AuditLogMiddleware: %v", err))
 		}
 	}
 	// method 维度过滤（middleware#267）：构造期校验 + 大写规范化。空清单是

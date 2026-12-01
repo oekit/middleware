@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"path/filepath"
 	"strconv"
 	"time"
 
@@ -163,10 +162,9 @@ func newRateLimitOptions(opts ...RateLimitOption) *RateLimitOptions {
 	// 同一份判据）：pathx.MatchesPath 宽松档把 filepath.ErrBadPattern 吞成
 	// 「不匹配」，一个坏 pattern 会让全部豁免判据静默失效——该限流的路径
 	// 429 误伤、该放行的探活路径占配额，且零信号。误配在启动期炸响。
-	for _, p := range cfg.SkipPaths {
-		if _, err := filepath.Match(p, ""); err != nil {
-			panic(fmt.Sprintf("mw.RateLimitMiddleware: invalid SkipPaths glob pattern %q: %v", p, err))
-		}
+	// glob 预检收编 pathx.ValidateGlob 单源（#201 判据，四处手抄收敛）
+	if err := pathx.ValidateGlob(cfg.SkipPaths...); err != nil {
+		panic(fmt.Sprintf("mw.RateLimitMiddleware: %v", err))
 	}
 	if cfg.KeyFunc == nil {
 		cfg.KeyFunc = defaultIPKey
