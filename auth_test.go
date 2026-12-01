@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 
@@ -667,4 +668,308 @@ func TestSubjectFrom_UnregisteredContext(t *testing.T) {
 	if _, ok := SubjectFromRequestContext(app.NewContext(8)); ok {
 		t.Error("SubjectFromRequestContext on untouched context should return ok=false")
 	}
+}
+
+// statusCoderError 实现 StatusCode() int 窄接口的错误桩（#356 缺口③：
+// verifier 用它表达「该错误应渲染的 HTTP 状态码」，如凭据格式非法 → 400）。
+type statusCoderError struct {
+	status int
+	msg    string
+}
+
+func (e *statusCoderError) Error() string   { return e.msg }
+func (e *statusCoderError) StatusCode() int { return e.status }
+
+// sentinelStatusErr 是「状态码面 + 哨兵包装」的组合形态桩（#356）：状态码
+// 取 StatusCode() 面，文案取 %w 链命中哨兵后的细节文本。
+type sentinelStatusErr struct {
+	status int
+	msg    string
+}
+
+func (e *sentinelStatusErr) Error() string   { return e.msg }
+func (e *sentinelStatusErr) StatusCode() int { return e.status }
+func (e *sentinelStatusErr) Unwrap() error   { return ErrInvalidToken }
+
+// TestBearerTokenAuth_Verifier_ErrorDetailPassthrough 细节透传（#356 缺口①）：
+// 哨兵 %w 包装携带的细节文本进响应体（账户停用/凭据轮换等可自助修复的错误
+// 不再被恒定文案掩盖）；纯 sentinel 与后端故障保持恒定文案（向后兼容红线），
+// 哨兵自身消息与基础设施错误文本不得外泄。
+func TestBearerTokenAuth_Verifier_ErrorDetailPassthrough(t *testing.T) {
+	tests := []struct {
+		name      string
+		err       error
+		wantCode  int
+		wantBody  string // 响应体必须包含
+		notInBody string // 响应体必须不包含
+	}{
+		{
+			name:      "wrapped invalid token passes detail",
+			err:       fmt.Errorf("account disabled: %w", ErrInvalidToken),
+			wantCode:  consts.StatusUnauthorized,
+			wantBody:  "account disabled",
+			notInBody: "unauthorized",
+		},
+		{
+			name:      "pure sentinel keeps constant text",
+			err:       ErrInvalidToken,
+			wantCode:  consts.StatusUnauthorized,
+			wantBody:  "unauthorized",
+			notInBody: "identity: invalid token",
+		},
+		{
+			name:      "wrapped forbidden passes detail",
+			err:       fmt.Errorf("credential rotated, please re-login: %w", ErrForbidden),
+			wantCode:  consts.StatusForbidden,
+			wantBody:  "credential rotated, please re-login",
+			notInBody: "forbidden",
+		},
+		{
+			name:      "pure forbidden sentinel keeps constant text",
+			err:       ErrForbidden,
+			wantCode:  consts.StatusForbidden,
+			wantBody:  "forbidden",
+			notInBody: "identity: forbidden",
+		},
+		{
+			name:      "backend failure text not leaked",
+			err:       errors.New("idp unavailable: dial tcp 10.0.0.1:443 refused"),
+			wantCode:  consts.StatusInternalServerError,
+			wantBody:  "authentication error",
+			notInBody: "dial tcp",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			v := &fakeTokenVerifier{err: tt.err}
+			c := buildCtx("dynamic-token")
+			runBearerAuth(t, c, WithTokenVerifier(v))
+			assert.DeepEqual(t, tt.wantCode, c.Response.StatusCode())
+			body := string(c.Response.Body())
+			if !strings.Contains(body, tt.wantBody) {
+				t.Errorf("body = %s, want contains %q", body, tt.wantBody)
+			}
+			if tt.notInBody != "" && strings.Contains(body, tt.notInBody) {
+				t.Errorf("body = %s, want NOT contains %q", body, tt.notInBody)
+			}
+		})
+	}
+}
+
+// TestBearerTokenAuth_Verifier_StatusCoderFace 状态码面（#356 缺口③）：错误
+// 实现 StatusCode() int 窄接口时渲染其状态码（凭据格式非法类客户端错误可
+// 表达 400 等，不必被 401/403 二分法吞掉语义）；未实现保持哨兵分型
+// （ErrorMapping 覆盖）。组合形态：状态码取面、文案取哨兵 %w 细节；
+// 未包装哨兵的面错误不透传 Error() 文本（防第三方库错误内泄），用标准文案。
+func TestBearerTokenAuth_Verifier_StatusCoderFace(t *testing.T) {
+	tests := []struct {
+		name     string
+		err      error
+		wantCode int
+		wantBody string
+	}{
+		{
+			name:     "status coder error renders its status",
+			err:      &statusCoderError{status: 400, msg: "malformed jwt structure"},
+			wantCode: 400,
+			wantBody: "bad request",
+		},
+		{
+			name:     "arbitrary status code passthrough",
+			err:      &statusCoderError{status: 429, msg: "idp rate limited"},
+			wantCode: 429,
+			wantBody: "too many requests",
+		},
+		{
+			name:     "status face wins over sentinel classification",
+			err:      &sentinelStatusErr{status: 400, msg: "missing required claim aud: identity: invalid token"},
+			wantCode: 400,
+			wantBody: "missing required claim aud",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			v := &fakeTokenVerifier{err: tt.err}
+			c := buildCtx("dynamic-token")
+			runBearerAuth(t, c, WithTokenVerifier(v))
+			assert.DeepEqual(t, tt.wantCode, c.Response.StatusCode())
+			body := string(c.Response.Body())
+			if !strings.Contains(body, tt.wantBody) {
+				t.Errorf("body = %s, want contains %q", body, tt.wantBody)
+			}
+			if strings.Contains(body, "identity: invalid token") {
+				t.Errorf("body = %s, sentinel text must not leak into response", body)
+			}
+		})
+	}
+}
+
+// TestBearerTokenAuth_Tolerant_MalformedHeaderAnonymous 可选认证（#356 缺口②）：
+// 无/坏 Bearer 头按匿名放行——不渲染 401，不调 verifier，不注入 Subject
+// （下游以 SubjectFrom ok=false 识别匿名请求）。
+func TestBearerTokenAuth_Tolerant_MalformedHeaderAnonymous(t *testing.T) {
+	tests := []struct {
+		name   string
+		header string
+	}{
+		{"missing header", ""},
+		{"non-bearer scheme", "Basic dXNlcjpwYXNz"},
+		{"empty token", "Bearer    "},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			v := &fakeTokenVerifier{sub: Subject{UserID: "should-not-happen"}}
+			h, probe := newBearerAuthEngine(t, WithTokenVerifier(v), WithAuthTolerant())
+			r := ut.PerformRequest(h, http.MethodGet, "/whoami", nil,
+				ut.Header{Key: "Authorization", Value: tt.header},
+			).Result()
+			assert.DeepEqual(t, consts.StatusOK, r.StatusCode())
+			if got := v.calls(); got != 0 {
+				t.Errorf("verifier called = %d on malformed header, want 0", got)
+			}
+			_, ok, _, okRC := probe.load()
+			if ok || okRC {
+				t.Error("anonymous request should NOT inject Subject")
+			}
+		})
+	}
+}
+
+// TestBearerTokenAuth_Tolerant_BadTokenAnonymous 可选认证下验失败（哨兵/
+// 后端故障）一律按匿名放行：不渲染错误、Warn 降级、Subject 不注入。
+func TestBearerTokenAuth_Tolerant_BadTokenAnonymous(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{"invalid token sentinel", ErrInvalidToken},
+		{"forbidden sentinel", ErrForbidden},
+		{"wrapped sentinel with detail", fmt.Errorf("account disabled: %w", ErrInvalidToken)},
+		{"backend failure", errors.New("idp unavailable")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			v := &fakeTokenVerifier{err: tt.err}
+			h, probe := newBearerAuthEngine(t, WithTokenVerifier(v), WithAuthTolerant())
+			r := ut.PerformRequest(h, http.MethodGet, "/whoami", nil,
+				ut.Header{Key: "Authorization", Value: "Bearer bad-token"},
+			).Result()
+			assert.DeepEqual(t, consts.StatusOK, r.StatusCode())
+			if got := v.calls(); got != 1 {
+				t.Errorf("verifier called = %d, want 1", got)
+			}
+			sub, ok, subRC, okRC := probe.load()
+			if ok || okRC {
+				t.Errorf("failed verify should NOT inject Subject, got %+v / %+v", sub, subRC)
+			}
+		})
+	}
+}
+
+// TestBearerTokenAuth_Tolerant_ValidTokenInjectsSubject 好 Bearer 照常注入：
+// 与缺省模式同一 Subject 注入面（ctx / RequestContext 双写出口、Method/Path
+// 以请求为准，口径与 Verifier_AllowInjectsSubject 一致）。
+func TestBearerTokenAuth_Tolerant_ValidTokenInjectsSubject(t *testing.T) {
+	v := &fakeTokenVerifier{sub: Subject{
+		UserID: "alice",
+		Claims: map[string]any{"scope": "read"},
+	}}
+	h, probe := newBearerAuthEngine(t, WithTokenVerifier(v), WithAuthTolerant())
+	r := ut.PerformRequest(h, http.MethodGet, "/whoami", nil,
+		ut.Header{Key: "Authorization", Value: "Bearer good-token"},
+	).Result()
+	assert.DeepEqual(t, consts.StatusOK, r.StatusCode())
+	sub, ok, subRC, okRC := probe.load()
+	if !ok || !okRC {
+		t.Fatalf("SubjectFrom(ctx)=%v SubjectFromRequestContext(c)=%v, want both ok", ok, okRC)
+	}
+	if sub.UserID != "alice" || subRC.UserID != "alice" {
+		t.Errorf("UserID ctx/rc = %q/%q, want alice", sub.UserID, subRC.UserID)
+	}
+	if sub.Method != "GET" || sub.Path != "/whoami" {
+		t.Errorf("Subject method/path = %q/%q, want GET//whoami (request wins)", sub.Method, sub.Path)
+	}
+	if sub.Claims["scope"] != "read" {
+		t.Errorf("Subject.Claims[scope] = %v, want read", sub.Claims["scope"])
+	}
+}
+
+// TestBearerTokenAuth_Tolerant_StaticToken 静态 token + Tolerant：不匹配按
+// 匿名放行，匹配照常经 SubjectExtractor 注入。
+func TestBearerTokenAuth_Tolerant_StaticToken(t *testing.T) {
+	h, probe := newBearerAuthEngine(t,
+		WithBearerToken(testBearerToken),
+		WithAuthTolerant(),
+		WithAuthSubjectExtractor(func(c *app.RequestContext) Subject {
+			return Subject{UserID: "static-user"}
+		}),
+	)
+	r := ut.PerformRequest(h, http.MethodGet, "/whoami", nil,
+		ut.Header{Key: "Authorization", Value: "Bearer wrong-token"},
+	).Result()
+	assert.DeepEqual(t, consts.StatusOK, r.StatusCode())
+	_, ok, _, okRC := probe.load()
+	if ok || okRC {
+		t.Error("static mismatch should NOT inject Subject in tolerant mode")
+	}
+	r2 := ut.PerformRequest(h, http.MethodGet, "/whoami", nil,
+		ut.Header{Key: "Authorization", Value: "Bearer " + testBearerToken},
+	).Result()
+	assert.DeepEqual(t, consts.StatusOK, r2.StatusCode())
+	sub, ok2, _, _ := probe.load()
+	if !ok2 || sub.UserID != "static-user" {
+		t.Errorf("valid static token should inject Subject, got ok=%v sub=%+v", ok2, sub)
+	}
+}
+
+// TestBearerTokenAuth_Tolerant_AuthorizerStillEnforced 鉴权面不参与「可选」
+// 降级：认证成功但 Authorizer 拒绝照常 403；匿名路径无主体，Authorizer 不调。
+func TestBearerTokenAuth_Tolerant_AuthorizerStillEnforced(t *testing.T) {
+	v := &fakeTokenVerifier{sub: Subject{UserID: "alice"}}
+	auth := &fakeAuthorizer{allowed: false}
+	h, probe := newBearerAuthEngine(t,
+		WithTokenVerifier(v),
+		WithAuthTolerant(),
+		WithAuthAuthorizer(auth),
+	)
+	r := ut.PerformRequest(h, http.MethodGet, "/whoami", nil,
+		ut.Header{Key: "Authorization", Value: "Bearer good-token"},
+	).Result()
+	assert.DeepEqual(t, consts.StatusForbidden, r.StatusCode())
+	if auth.called != 1 {
+		t.Errorf("Authorizer called = %d on authenticated request, want 1", auth.called)
+	}
+	r2 := ut.PerformRequest(h, http.MethodGet, "/whoami", nil).Result()
+	assert.DeepEqual(t, consts.StatusOK, r2.StatusCode())
+	if auth.called != 1 {
+		t.Errorf("Authorizer called = %d on anonymous request, want 0", auth.called)
+	}
+	_, ok, _, _ := probe.load()
+	if ok {
+		t.Error("anonymous request should NOT inject Subject")
+	}
+}
+
+// TestBearerTokenAuth_TolerantAndDisabledPanics 「纯放行」与「可选认证」是
+// 两个决策，混配必是误配：构造期 panic（fail-fast，与 Token/Verifier 互斥
+// 同口径，#356）。
+func TestBearerTokenAuth_TolerantAndDisabledPanics(t *testing.T) {
+	defer func() {
+		if r := recover(); r == nil {
+			t.Error("WithAuthDisabled + WithAuthTolerant should panic at construction")
+		}
+	}()
+	_ = BearerTokenAuth(WithBearerToken(testBearerToken), WithAuthDisabled(), WithAuthTolerant())
+}
+
+// TestBearerTokenAuth_TolerantStillRequiresCredential Tolerant 只是认证可选
+// 的语义开关，不豁免凭证单源校验：没有校验源的「可选认证」就是 Disabled，
+// 混装只会掩盖误配 → 构造期 panic。
+func TestBearerTokenAuth_TolerantStillRequiresCredential(t *testing.T) {
+	defer func() {
+		if r := recover(); r == nil {
+			t.Error("WithAuthTolerant without credential source should panic at construction")
+		}
+	}()
+	_ = BearerTokenAuth(WithAuthTolerant())
 }

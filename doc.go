@@ -33,7 +33,9 @@
 //     且未 WithAuthDisabled 时构造期 panic，fail-fast；可插拔 TokenVerifier +
 //     authx/identity 协议中立身份契约接入壳——WithAuthxTokenVerifier/
 //     WithAuthxAuthorizer 直接接 authx 实现，哨兵同值别名 401/403 分型零翻译，
-//     #293/#342）
+//     #293/#342；#356 三面增强：哨兵 %w 包装的细节文本透传进响应体、
+//     WithAuthTolerant 可选认证（有 Bearer 就验、失败按匿名放行）、
+//     StatusCode() int 状态码面）
 //   - 身份契约接入壳（authx.go，#342）— mw.Subject.Authx()/SubjectFromAuthx
 //     双向投影 + NewAuthxAuthorizer/NewAuthxTokenVerifier（nil 构造期 panic）
 //   - WithAuthxAuthorizer/WithAuthxTokenVerifier 糖：协议中立形状单点在
