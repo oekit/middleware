@@ -28,6 +28,36 @@ func FromRequestContext(c *app.RequestContext) string {
 	return fmt.Sprintf("%v", v)
 }
 
+
+// HMWOption 定制 hmw 中间件行为（函数选项，仓规 XxxOption 形态）。
+type HMWOption func(*hmwOptions)
+
+type hmwOptions struct {
+	// idLength 是自生成 trace_id 的长度（缺省 traceid.IDLength=12；
+	// W3C 平台口径可取 32）。
+	idLength int
+	// traceSource 非 nil 时为**链路权威来源**提取器（#366 span 优先桥）：
+	// 返回 ok=true 的 ID 覆盖客户端头与自生成——典型注入
+	// traceid.SpanTraceFromContext（OTel span 在场时 APM trace 优先），
+	// 本包由此保持 otel-free（trace API 面归 traceid，R3 根依赖棘轮口径）。
+	traceSource func(ctx context.Context) (string, bool)
+}
+
+func defaultHMWOptions() hmwOptions { return hmwOptions{idLength: traceid.IDLength} }
+
+// WithIDLength 定制自生成 trace_id 的长度（#366）：缺省 12 位；≤0 取缺省；
+// >traceid.MaxIDLength 由 traceid.NewIDWithLength 截到 64。
+func WithIDLength(n int) HMWOption { return func(o *hmwOptions) { o.idLength = n } }
+
+// WithTraceIDSource 注入链路权威 trace 提取器（#366 span 优先桥）：ok=true
+// 时该 ID 覆盖客户端头与自生成，三处注入（响应头/RequestContext/标准
+// context）一致落位。缺省 nil = 历史行为（客户端头 → 自生成），零破坏。
+// OTel 场景注入 traceid.SpanTraceFromContext——「日志 trace_id 与 APM trace
+// 对不上」的双轨断开就此闭合。
+func WithTraceIDSource(fn func(ctx context.Context) (string, bool)) HMWOption {
+	return func(o *hmwOptions) { o.traceSource = fn }
+}
+
 // Middleware 返回请求 ID 中间件链，负责 trace_id 的生成、透传与桥接。
 //
 // 采用社区标准实现 hertz-contrib/requestid 承载请求头透传流程，并附加一层
@@ -64,24 +94,46 @@ func FromRequestContext(c *app.RequestContext) string {
 //	// 注册为最前置的中间件（在 ResponseMiddleware 之前）
 //	h.Use(hmw.Middleware()...)
 //	h.Use(mw.RecoveryMiddleware()) // 必须有：无 Recovery 的 panic = 断连/进程死
-func Middleware() []app.HandlerFunc {
+func Middleware() []app.HandlerFunc { return MiddlewareWith() }
+
+// MiddlewareWith 按选项构造 trace_id 中间件链（#366）。零选项 = Middleware()
+// 历史行为逐字不变；选项见 HMWOption。
+func MiddlewareWith(opts ...HMWOption) []app.HandlerFunc {
+	o := defaultHMWOptions()
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&o)
+		}
+	}
 	gen := requestid.New(
 		requestid.WithCustomHeaderStrKey(requestid.HeaderStrKey(traceid.HeaderKey)),
 		requestid.WithGenerator(func(ctx context.Context, c *app.RequestContext) string {
-			// ID 生成唯一入口：traceid.NewID（trace_id 真相源，#273）。
-			return traceid.NewID()
+			// ID 生成唯一入口：traceid.NewIDWithLength（trace_id 真相源，#273；
+			// 长度可配 #366）。
+			return traceid.NewIDWithLength(o.idLength)
 		}),
 	)
 
 	bridge := func(ctx context.Context, c *app.RequestContext) {
-		// 直接从响应头读取 requestid 写入的 ID（避免依赖 requestid 包级全局变量）
-		rid := c.Response.Header.Get(traceid.HeaderKey)
-		if !validTraceID(rid) {
-			// 客户端可控头：垃圾值（超长/任意字符）原样进响应头会撞 ID 伪造
-			// 调用链关联、日志洪水。requestid 只在请求头"缺失"时生成，对
-			// 非空垃圾值不兜底——这里直接替换为新生成的合法 ID 并补齐三处
-			// 注入（c.Header 覆盖残留值），保证该请求 trace 链路不断。
-			rid = traceid.NewID()
+		// 链路权威来源优先（#366 span 优先桥）：traceSource ok=true 时 span
+		// trace 覆盖一切——APM 已给本请求定了 trace，客户端头/自生成都只能
+		// 是它的影子。缺省 nil = 历史行为逐字保留。
+		rid := ""
+		if o.traceSource != nil {
+			if id, ok := o.traceSource(ctx); ok {
+				rid = id
+			}
+		}
+		if rid == "" {
+			// 直接从响应头读取 requestid 写入的 ID（避免依赖 requestid 包级全局变量）
+			rid = c.Response.Header.Get(traceid.HeaderKey)
+			if !validTraceID(rid) {
+				// 客户端可控头：垃圾值（超长/任意字符）原样进响应头会撞 ID 伪造
+				// 调用链关联、日志洪水。requestid 只在请求头"缺失"时生成，对
+				// 非空垃圾值不兜底——这里直接替换为新生成的合法 ID 并补齐三处
+				// 注入（c.Header 覆盖残留值），保证该请求 trace 链路不断。
+				rid = traceid.NewIDWithLength(o.idLength)
+			}
 		}
 		c.Header(traceid.HeaderKey, rid)
 		c.Set(traceid.Key, rid)
