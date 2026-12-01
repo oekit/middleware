@@ -1,5 +1,9 @@
 
 
+## [v0.26.1] — 2026-12-01
+
+- refactor: SkipPaths glob 构造期预检收编 pathx.ValidateGlob 单源（2026-12-01 服务族审计条目 5，middleware#357）——四处手抄「filepath.Match(p, "") + panic 判据」（chainmw/accesslog #161、prometheus #201、ratelimit、auditlog #201+#206）收敛为 pathx.ValidateGlob 一份；auditlog 空 pattern 拦截（#206）为独立语义判据保留原位；panic 文案改为内嵌单源错误（含模式与位置）。pkg 地板随迁 v0.67.0
+
 ## [v0.26.0] — 2026-11-30
 
 - - feat: 导出 `SetRateLimitRejectHeaders`（middleware#347，2026-11-30 深挖审计主发现 sim 1.00）——hertz/governance 因本函数未导出而同构本地化的逐字副本退役，限流拒绝响应头口径归一；hostOnly 两处改 `convert.HostOnly` 委托（pkg#628 三份同型归一）。连带地板波：core v0.21.0（scalar-sink）/ pkg v0.65.0 / concurrency v0.42.0（Close(ctx) 契约，测试面三处随迁）/ logx v0.14.0 / registry v0.10.0。
