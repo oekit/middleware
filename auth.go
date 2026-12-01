@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"errors"
+	"net/http"
 	"strings"
 
 	"github.com/cloudwego/hertz/pkg/app"
@@ -21,8 +22,12 @@ var authLog = logx.Delegating("middleware-auth")
 // #342 起是 identity.ErrInvalidToken 的**同值别名**：authx 实现返回 identity
 // 哨兵（authx/identity 契约见其包文档），mw 侧 errors.Is 直接命中——两条
 // 身份栈的错误语义零翻译。唯一可观测变化是哨兵消息文本（原 "mw: invalid
-// token"，现 "identity: invalid token"）：errors.Is 判定不受影响，哨兵消息
-// 本就不进响应体（401 响应文案恒为 "unauthorized"）。
+// token"，现 "identity: invalid token"）：errors.Is 判定不受影响。
+//
+// #356 起渲染层兑现契约的细节承诺：identity/errors.go 鼓励 %w 包装携带细节
+// （账户停用/凭据已轮换/须先改初始密码等可自助修复的错误），命中哨兵的错误
+// 剥掉哨兵自身消息后透传细节文本进 401 响应体；纯 sentinel（无包装细节）
+// 保持恒定文案 "unauthorized" 不变。
 var ErrInvalidToken = identity.ErrInvalidToken
 
 // ErrForbidden 表示凭证本身有效、但该主体无权使用它（403）。TokenVerifier
@@ -30,8 +35,9 @@ var ErrInvalidToken = identity.ErrInvalidToken
 // 403 语义一致。
 //
 // #342 起是 identity.ErrForbidden 的同值别名（同 ErrInvalidToken 的打通
-// 逻辑；消息文本 "mw: forbidden" → "identity: forbidden"，403 响应文案
-// 恒为 "forbidden"，不受影响）。
+// 逻辑；消息文本 "mw: forbidden" → "identity: forbidden"）。#356 起同
+// ErrInvalidToken：%w 包装的细节文本透传进 403 响应体，纯 sentinel 保持
+// 恒定文案 "forbidden" 不变。
 var ErrForbidden = identity.ErrForbidden
 
 // Subject 描述当前请求的认证主体,供 Authorizer 决策。
@@ -101,10 +107,21 @@ type SubjectExtractor func(c *app.RequestContext) Subject
 //     SubjectFromRequestContext 双写出口），Authorizer（若配置）拿同一
 //     Subject 决策。
 //   - (_, ErrInvalidToken)：凭证无效 → 401（与静态 token 不匹配同语义）。
-//     可用 fmt.Errorf("...: %w", mw.ErrInvalidToken) 携带细节且仍被识别。
-//   - (_, ErrForbidden)：凭证有效但主体无权使用它 → 403。
+//     可用 fmt.Errorf("...: %w", mw.ErrInvalidToken) 携带细节且仍被识别；
+//     #356 起细节文本透传进 401 响应体（剥哨兵自身消息，纯 sentinel 保持
+//     恒定文案 "unauthorized"）。
+//   - (_, ErrForbidden)：凭证有效但主体无权使用它 → 403（细节透传同上）。
 //   - (_, 其他 error)：校验后端故障（DB/IdP 不可用等）→ 500 并打 Error
-//     日志——不把基础设施故障伪装成 401 触发客户端无意义地重试/轮换凭据。
+//     日志——不把基础设施故障伪装成 401 触发客户端无意义地重试/轮换凭据，
+//     错误文本不进响应体（可能携带内部细节）。
+//
+// 状态码面（#356 缺口③）：错误链上实现 `StatusCode() int` 窄接口的错误
+// （errors.As 探测，%w 包装链中同样可探）优先定 HTTP 状态码——凭据格式
+// 非法类客户端错误（结构无效的 JWT/缺必需 claim）属请求问题，业务可表达
+// 400 等，不必被 401/403 二分法吞掉语义；未实现保持上述哨兵分型不变。
+// 文案面独立于状态码面：细节只经哨兵 %w 包装契约透传，实现 StatusCode()
+// 但未包装哨兵的错误用状态码对应的标准文案（第三方库错误文本可能携带
+// 内部细节，不进响应体）。
 //
 // 与静态模式互斥：WithBearerToken（非空）与 WithTokenVerifier 同时配置
 // 时构造期 panic（凭证校验单源，避免「静态串过了、verifier 没跑」的
@@ -184,7 +201,16 @@ type BearerTokenOptions struct {
 	// Disabled 显式关闭认证（本地联调/明确不需要认证的服务用）。
 	// 置位后中间件等价于直通，不再要求 Token。这是一个可 grep、可审计的
 	// 显式开关——「没配 token」与「明确决定不要认证」必须可区分。
+	// 需要「有 Bearer 就验、失败按匿名放行」的可选认证用 WithAuthTolerant
+	// （#356），本开关保持纯放行语义（不解析凭证）。与 Tolerant 互斥。
 	Disabled bool
+
+	// Tolerant 可选认证（#356 缺口②）：有 Bearer 就验，失败按匿名放行
+	// （不渲染错误、直接 c.Next），验成功身份照常注入（与缺省模式同一
+	// Subject 注入面）。与 Disabled 互斥（同时配置构造期 panic——纯放行
+	// 与可选认证是两个决策，混配必是误配）；不豁免凭证单源校验（仍须
+	// 配置 Token 或 Verifier 之一）。
+	Tolerant bool
 
 	// SkipPaths 不需要认证的路径列表，如 ["/ping", "/healthz", "/metrics"]。
 	// 匹配语义（#187）：**精确匹配**（与 c.Path() 原文 == 比较，非 glob，
@@ -248,9 +274,39 @@ func WithVerifier(v TokenVerifier) BearerTokenOption {
 // 与「忘配 Token」的区别是本开关可 grep、可审计——代码评审能一眼看到
 // 「明确决定不要认证」的决策点。Token 未配置且未设置本开关时，
 // BearerTokenAuth 在构造期 panic（fail-fast，与 RateLimitMiddleware 同口径）。
+//
+// 本开关是**纯放行**（不解析凭证）。需要「有 Bearer 就验、失败按匿名放行、
+// 成功照常注入身份」的可选认证用 WithAuthTolerant（#356）；两者互斥
+// （同时配置构造期 panic）。
 func WithAuthDisabled() BearerTokenOption {
 	return func(o *BearerTokenOptions) {
 		o.Disabled = true
+	}
+}
+
+// WithAuthTolerant 启用可选认证（#356 缺口②）：有 Bearer 就验，失败按
+// 匿名放行（不渲染错误、直接 c.Next），验成功身份照常注入——与缺省模式
+// 同一 Subject 注入面（SubjectFrom / SubjectFromRequestContext 双写出口），
+// Authorizer（若配置）仅在认证成功路径调起。
+//
+// 与 WithAuthDisabled 的分工：Disabled 是纯放行（不解析凭证，「明确决定
+// 不要认证」，语义不变）；Tolerant 是「认证可选」——本地联调/灰度期/
+// 公开内容加可选个性化的服务用它拿「有身份就用、没身份不挡」：
+//   - 无/坏 Bearer 头 → 匿名放行（缺省模式是 401）；匿名是这类服务的
+//     常态，不算错误；
+//   - 校验失败（哨兵/静态 token 不匹配/后端故障）→ 一律匿名放行 + Warn
+//     留信号（宁降级不阻断，口径同 TrustedHeadersIdentity 的
+//     BadRolesAnonymous）；
+//   - 校验成功 → 与缺省模式完全一致：Subject 注入、Authorizer 决策
+//     （拒绝照常 403——鉴权面不参与「可选」降级，降级只发生在认证面）。
+//
+// 匿名路径不注入 Subject：下游以 SubjectFrom 返回 ok=false 识别匿名请求
+// （与「中间件未注册」同读数）。与 WithAuthDisabled 互斥（同时配置构造期
+// panic）；不豁免凭证单源校验——Tolerant 仍须配置 Token 或 Verifier 之一
+// （没有校验源的「可选认证」就是 Disabled，混装只会掩盖误配）。
+func WithAuthTolerant() BearerTokenOption {
+	return func(o *BearerTokenOptions) {
+		o.Tolerant = true
 	}
 }
 
@@ -331,6 +387,101 @@ func cutBearerToken(header string) (string, bool) {
 	return token, true
 }
 
+// classifyVerifyError 分型 verifier 错误 → (HTTP 状态码, 是否校验后端故障)。
+//
+// 状态码面（#356 缺口③）优先于哨兵分型：错误链（errors.As 探测，%w 包装
+// 链中同样可探，与哨兵的 errors.Is 分型同构）上有实现 StatusCode() int 的
+// 错误时直接取其状态码——凭据格式非法类客户端错误（结构无效的 JWT/缺必需
+// claim）属请求问题，业务可表达 400 等，不必被 401/403 二分法吞掉语义。
+// 未实现按哨兵分型：ErrInvalidToken → 401、ErrForbidden → 403、其他 → 500
+// （校验后端故障），历史行为不变。
+func classifyVerifyError(err error) (status int, backendFault bool) {
+	var sc interface{ StatusCode() int }
+	if errors.As(err, &sc) {
+		return sc.StatusCode(), false
+	}
+	switch {
+	case errors.Is(err, ErrInvalidToken):
+		return 401, false
+	case errors.Is(err, ErrForbidden):
+		return 403, false
+	default:
+		return 500, true
+	}
+}
+
+// verifyErrorDetail 提取哨兵包装错误携带的细节文本（#356 缺口①）。
+// identity/errors.go 契约鼓励 fmt.Errorf("...: %w", 哨兵) 包装携带细节——
+// 账户停用/凭据已轮换/须先改初始密码等可自助修复的错误，此前被恒定文案
+// 掩盖成不可解释的 401 墙。剥掉哨兵自身消息（fmt.Errorf "%w 在尾部" 的
+// 惯例形态，兼容头部形态），剩余文本即细节；纯 sentinel（无包装细节）返回
+// 空串，调用方回退恒定文案（响应体契约向后兼容）。仅哨兵命中错误参与本面
+// （renderVerifyError 侧把关）：基础设施/第三方库错误文本永不进响应体。
+func verifyErrorDetail(err error) string {
+	msg := err.Error()
+	for _, sent := range []string{ErrInvalidToken.Error(), ErrForbidden.Error()} {
+		switch {
+		case msg == sent:
+			return "" // 纯 sentinel，无包装细节
+		case strings.HasSuffix(msg, ": "+sent):
+			msg = strings.TrimSuffix(msg, ": "+sent)
+		case strings.HasPrefix(msg, sent+": "):
+			msg = strings.TrimPrefix(msg, sent+": ")
+		}
+	}
+	return strings.TrimSpace(msg)
+}
+
+// verifyErrorFallbackText 是无细节文本时的恒定文案（向后兼容红线：401/403/
+// 500 维持历史响应体 "unauthorized"/"forbidden"/"authentication error"）。
+// StatusCode 面引入的新状态码用标准原因短语的小写形式（400 → "bad
+// request"），StatusText 未收录的码回退 500 文案。
+func verifyErrorFallbackText(status int) string {
+	switch status {
+	case 401:
+		return "unauthorized"
+	case 403:
+		return "forbidden"
+	case 500:
+		return "authentication error"
+	}
+	if t := http.StatusText(status); t != "" {
+		return strings.ToLower(t)
+	}
+	return "authentication error"
+}
+
+// renderVerifyError 渲染 TokenVerifier 的错误响应（#356）。
+//
+// 状态码面（缺口③）在前：classifyVerifyError 先探 StatusCode() 窄接口、
+// 再落哨兵分型，未实现者保持 401/403/500 历史行为。
+//
+// 文案面（缺口①）：命中哨兵的错误透传 %w 包装的细节文本（剥哨兵自身消息，
+// 纯 sentinel 回退恒定文案）；未命中哨兵的错误只用状态码对应的标准文案，
+// Error() 文本不进响应体——校验后端故障（500）照旧打 Error 日志，第三方
+// 库错误（如 IdP SDK 的响应体携带型错误）可能夹带内部细节，细节面的唯一
+// 入口是哨兵 %w 包装契约。需要「状态码 + 细节」组合时，业务自定义错误同时
+// 实现 StatusCode() 并经 %w 链挂哨兵即可（两正交面自动组合）。
+func renderVerifyError(ctx context.Context, c *app.RequestContext, path string, err error) {
+	status, backendFault := classifyVerifyError(err)
+	if backendFault {
+		// 校验后端故障：显式 500 + Error 日志，不把基础设施故障伪装成 401
+		// 触发客户端无意义地重试/轮换凭据（历史行为）；错误文本不进响应体。
+		authLog.CtxError(ctx, "token verifier error", "path", path, logx.ErrKey, err)
+		ErrorResp(c, status, "authentication error")
+		return
+	}
+	msg := ""
+	if errors.Is(err, ErrInvalidToken) || errors.Is(err, ErrForbidden) {
+		// 文案面（缺口①）：仅哨兵契约错误透传 %w 包装细节。
+		msg = verifyErrorDetail(err)
+	}
+	if msg == "" {
+		msg = verifyErrorFallbackText(status)
+	}
+	ErrorResp(c, status, msg)
+}
+
 // BearerTokenAuth 返回一个 Bearer Token 认证中间件,可选配鉴权钩子。
 //
 // 构造期校验（fail-fast，#97）:
@@ -339,7 +490,9 @@ func cutBearerToken(header string) (string, bool) {
 //	（WithTokenVerifier/WithVerifier）必须**恰好配置一个**：
 //	  - 都缺 → panic（「未配置」与「明确不要认证」必须可区分）；
 //	  - 都配 → panic（凭证校验单源，避免两套口径分叉）；
-//	  - WithAuthDisabled 显式关闭优先，等价于不注册本中间件。
+//	  - WithAuthDisabled 显式关闭优先，等价于不注册本中间件；
+//	  - WithAuthDisabled 与 WithAuthTolerant 同时配置 → panic（#356：
+//	    纯放行与可选认证是两个决策，混配必是误配）。
 //	此前的「Token 为空 → 直接放行」是运行期静默 fail-open（无日志无告警），
 //	与同包 RateLimitMiddleware 对未配置 Rate/Burst 的构造期 panic 是两套
 //	安全哲学；本函数对齐后者：误配必须在启动期炸响，而不是让认证层无声消失。
@@ -347,12 +500,17 @@ func cutBearerToken(header string) (string, bool) {
 // 校验流程:
 //  1. WithAuthDisabled → 直接放行（显式关闭，等价于不注册本中间件）
 //  2. 路径在 SkipPaths（精确匹配，#187，非 glob）或命中 SkipFunc → 放行
-//  3. 从 Authorization: Bearer <token> 切出 token（RFC 7235，格式非法 → 401）
+//  3. 从 Authorization: Bearer <token> 切出 token（RFC 7235，格式非法 → 401；
+//     Tolerant 模式按匿名放行，#356）
 //  4. 凭证校验（单源）:
-//     - 静态模式：与配置 token 做常量时间比较，不匹配 → 401；
-//     随后用 SubjectExtractor 提取 Subject（默认仅 Method/Path）。
+//     - 静态模式：与配置 token 做常量时间比较，不匹配 → 401（Tolerant 模式
+//     按匿名放行）；随后用 SubjectExtractor 提取 Subject（默认仅
+//     Method/Path）。
 //     - verifier 模式：TokenVerifier.Verify(ctx, c, token) 出 Subject；
-//     ErrInvalidToken → 401，ErrForbidden → 403，其他 error → 500。
+//     错误渲染先探 StatusCode() int 状态码面（#356 缺口③），再落哨兵分型：
+//     ErrInvalidToken → 401，ErrForbidden → 403，其他 error → 500；哨兵
+//     %w 包装的细节文本透传进响应体（#356 缺口①）。Tolerant 模式验失败
+//     一律按匿名放行（#356 缺口②）。
 //  5. Subject 回填本次请求的 Method/Path 后注入 context（ctx +
 //     RequestContext 双写），下游经 SubjectFrom / SubjectFromRequestContext
 //     读取 principal 与 Claims。
@@ -387,9 +545,16 @@ func cutBearerToken(header string) (string, bool) {
 //
 //	// 本地联调/明确不需要认证：显式关闭（可 grep、可审计）
 //	h.Use(mw.BearerTokenAuth(mw.WithAuthDisabled()))
+//
+//	// 可选认证（#356）：有 Bearer 就验、失败按匿名放行（公开内容加可选
+//	// 个性化/灰度期）；handler 侧以 SubjectFrom 的 ok 区分匿名与已认证
+//	h.Use(mw.BearerTokenAuth(mw.WithTokenVerifier(v), mw.WithAuthTolerant()))
 func BearerTokenAuth(opts ...BearerTokenOption) app.HandlerFunc {
 	cfg := newBearerTokenOptions(opts...)
 
+	if cfg.Disabled && cfg.Tolerant {
+		panic("mw.BearerTokenAuth: WithAuthDisabled and WithAuthTolerant are mutually exclusive, pure pass-through and optional auth are different decisions")
+	}
 	if cfg.Disabled {
 		return func(ctx context.Context, c *app.RequestContext) { c.Next(ctx) }
 	}
@@ -412,9 +577,16 @@ func BearerTokenAuth(opts ...BearerTokenOption) app.HandlerFunc {
 			return
 		}
 
-		// RFC 7235: scheme 大小写不敏感；格式非法统一 401，不进入校验后端。
+		// RFC 7235: scheme 大小写不敏感；格式非法统一 401（Tolerant 模式按
+		// 匿名放行，#356），不进入校验后端。
 		t, ok := cutBearerToken(string(c.GetHeader("Authorization")))
 		if !ok {
+			if cfg.Tolerant {
+				// 可选认证（#356 缺口②）：无/坏 Bearer 头按匿名放行——公开
+				// 内容加可选个性化形态下匿名是常态，不算错误，不渲染。
+				c.Next(ctx)
+				return
+			}
 			ErrorResp(c, 401, "unauthorized")
 			return
 		}
@@ -425,21 +597,29 @@ func BearerTokenAuth(opts ...BearerTokenOption) app.HandlerFunc {
 			// 避免已校验身份被客户端可控请求头二次改写）。
 			s, err := cfg.Verifier.Verify(ctx, c, t)
 			if err != nil {
-				switch {
-				case errors.Is(err, ErrInvalidToken):
-					ErrorResp(c, 401, "unauthorized")
-				case errors.Is(err, ErrForbidden):
-					ErrorResp(c, 403, "forbidden")
-				default:
-					// 校验后端故障：显式 500 + Error 日志，不伪装成 401。
-					authLog.CtxError(ctx, "token verifier error", "path", path, logx.ErrKey, err)
-					ErrorResp(c, 500, "authentication error")
+				if cfg.Tolerant {
+					// 可选认证（#356 缺口②）：验失败按匿名放行，不渲染错误
+					// （宁降级不阻断，口径同 TrustedHeadersIdentity 的
+					// BadRolesAnonymous）；Warn 留信号，坏凭证与后端故障
+					// 都可观测。
+					authLog.CtxWarn(ctx, "token verify failed, degraded to anonymous",
+						"path", path, logx.ErrKey, err)
+					c.Next(ctx)
+					return
 				}
+				// 渲染先探 StatusCode() 状态码面（#356 缺口③），再落哨兵
+				// 分型；哨兵 %w 包装的细节文本透传（#356 缺口①）。
+				renderVerifyError(ctx, c, path, err)
 				return
 			}
 			sub = s
 		} else {
 			if subtle.ConstantTimeCompare([]byte(t), []byte(cfg.Token)) != 1 {
+				if cfg.Tolerant {
+					authLog.CtxWarn(ctx, "static token mismatch, degraded to anonymous", "path", path)
+					c.Next(ctx)
+					return
+				}
 				ErrorResp(c, 401, "unauthorized")
 				return
 			}
