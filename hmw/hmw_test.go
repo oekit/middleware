@@ -87,3 +87,77 @@ func TestNewTraceID_Format(t *testing.T) {
 		}
 	}
 }
+
+// TestMiddlewareWith_TraceSourcePriority 端到端回归（#366 span 优先桥）：
+// traceSource ok=true 的 ID 覆盖客户端头与自生成，响应头 / c.Set / 标准
+// ctx 三处一致；ok=false 回落历史链（客户端头 → 自生成）。
+func TestMiddlewareWith_TraceSourcePriority(t *testing.T) {
+	const apmTrace = "0102030405060708090a0b0c0d0e0f10"
+	source := func(ctx context.Context) (string, bool) { return apmTrace, true }
+
+	h := server.New(
+		server.WithHostPorts("127.0.0.1:0"),
+		server.WithDisablePrintRoute(true),
+	)
+	h.Use(MiddlewareWith(WithTraceIDSource(source))...)
+	var inCtx string
+	h.GET("/t", func(ctx context.Context, c *app.RequestContext) {
+		inCtx = FromRequestContext(c)
+		c.String(200, "ok")
+	})
+
+	// 客户端头（合法）也被 span 覆盖——APM 是链路权威
+	w := ut.PerformRequest(h.Engine, "GET", "/t", nil, ut.Header{Key: "X-Trace-Id", Value: "client-id-123"})
+	if got := w.Header().Get("X-Trace-Id"); got != apmTrace {
+		t.Errorf("span 优先：响应头 = %q，want %q", got, apmTrace)
+	}
+	if inCtx != apmTrace {
+		t.Errorf("span 优先：ctx trace_id = %q，want %q", inCtx, apmTrace)
+	}
+}
+
+// TestMiddlewareWith_TraceSourceMiss_Fallback 提取器 miss（ok=false）回落
+// 历史链：合法客户端头透传、非法/缺失自生成——缺省行为零破坏的反面验证。
+func TestMiddlewareWith_TraceSourceMiss_Fallback(t *testing.T) {
+	miss := func(ctx context.Context) (string, bool) { return "", false }
+
+	h := server.New(
+		server.WithHostPorts("127.0.0.1:0"),
+		server.WithDisablePrintRoute(true),
+	)
+	h.Use(MiddlewareWith(WithTraceIDSource(miss))...)
+	h.GET("/t", func(ctx context.Context, c *app.RequestContext) { c.String(200, "ok") })
+
+	w := ut.PerformRequest(h.Engine, "GET", "/t", nil, ut.Header{Key: "X-Trace-Id", Value: "client-id-456"})
+	if got := w.Header().Get("X-Trace-Id"); got != "client-id-456" {
+		t.Errorf("miss 后合法客户端头应透传，got %q", got)
+	}
+
+	w = ut.PerformRequest(h.Engine, "GET", "/t", nil)
+	if got := w.Header().Get("X-Trace-Id"); !validTraceID(got) {
+		t.Errorf("miss 后应自生成合法 ID，got %q", got)
+	}
+}
+
+// TestMiddlewareWith_IDLength 长度可配（#366）：WithIDLength(32) 下自生成
+// ID 恒 32 位纯十六进制（W3C 平台口径）；缺省仍 12 位。
+func TestMiddlewareWith_IDLength(t *testing.T) {
+	h := server.New(
+		server.WithHostPorts("127.0.0.1:0"),
+		server.WithDisablePrintRoute(true),
+	)
+	h.Use(MiddlewareWith(WithIDLength(32))...)
+	h.GET("/t", func(ctx context.Context, c *app.RequestContext) { c.String(200, "ok") })
+
+	w := ut.PerformRequest(h.Engine, "GET", "/t", nil)
+	got := w.Header().Get("X-Trace-Id")
+	if len(got) != 32 {
+		t.Fatalf("WithIDLength(32) 生成长度 = %d，want 32", len(got))
+	}
+	for _, r := range got {
+		isHex := (r >= '0' && r <= '9') || (r >= 'a' && r <= 'f')
+		if !isHex {
+			t.Fatalf("生成 ID %q 含非十六进制字符", got)
+		}
+	}
+}
