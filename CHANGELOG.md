@@ -1,5 +1,11 @@
 
 
+## [v0.27.0] — 2026-12-02
+
+- feat(auth): BearerTokenAuth 三面增强（mw#365，oekit/middleware#356）：①verifier 细节透传——identity 契约的 %w 包装细节文本进入响应体（可自助修复的错误不再伪装成 401 墙），纯 sentinel 回退恒定文案向后兼容，非哨兵错误文本永不外泄；②WithAuthTolerant 可选认证——有 Bearer 就验、失败按匿名放行、成功照常注入身份，与 WithAuthDisabled（纯放行语义不变）/WithAuthSkipFunc 并列，构造期互斥校验；③状态码面——verifier 错误实现 StatusCode() int 窄接口时先于哨兵分型取状态码（errors.As 探面），未实现保持 401/403/500 历史行为。随车同地板 pkg v0.68.2
+
+关联问题单：middleware#356。
+
 ## [v0.26.1] — 2026-12-01
 
 - refactor: SkipPaths glob 构造期预检收编 pathx.ValidateGlob 单源（2026-12-01 服务族审计条目 5，middleware#357）——四处手抄「filepath.Match(p, "") + panic 判据」（chainmw/accesslog #161、prometheus #201、ratelimit、auditlog #201+#206）收敛为 pathx.ValidateGlob 一份；auditlog 空 pattern 拦截（#206）为独立语义判据保留原位；panic 文案改为内嵌单源错误（含模式与位置）。pkg 地板随迁 v0.67.0
