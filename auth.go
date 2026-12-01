@@ -392,13 +392,23 @@ func cutBearerToken(header string) (string, bool) {
 // 状态码面（#356 缺口③）优先于哨兵分型：错误链（errors.As 探测，%w 包装
 // 链中同样可探，与哨兵的 errors.Is 分型同构）上有实现 StatusCode() int 的
 // 错误时直接取其状态码——凭据格式非法类客户端错误（结构无效的 JWT/缺必需
-// claim）属请求问题，业务可表达 400 等，不必被 401/403 二分法吞掉语义。
-// 未实现按哨兵分型：ErrInvalidToken → 401、ErrForbidden → 403、其他 → 500
-// （校验后端故障），历史行为不变。
+// claim）属请求问题，业务可表达 400 等，不必被 401/403 二分法吞掉语义：
+//   - 状态码 >= 500 同属校验后端故障（中#3）：IdP 不可用形态的自定义错误
+//     （如 503）此前一律 backendFault=false——响应体正确但零日志，
+//     TokenVerifier「后端故障 5xx + Error 日志」契约对状态码面失守；
+//   - 状态码 <= 0 = 错误未表达有效 HTTP 语义（pkg BizError HTTPCode=0 的
+//     「未指定」契约：BizCode→HTTP 推导归 StatusMapper 这一运行时动态面，
+//     错误自身不背）→ 落哨兵分型，与未实现该接口的错误同路径，0 永不直接
+//     当 HTTP 状态码写出。
+//
+// 未命中（或状态码面未表达有效值）按哨兵分型：ErrInvalidToken → 401、
+// ErrForbidden → 403、其他 → 500（校验后端故障），历史行为不变。
 func classifyVerifyError(err error) (status int, backendFault bool) {
 	var sc interface{ StatusCode() int }
 	if errors.As(err, &sc) {
-		return sc.StatusCode(), false
+		if status := sc.StatusCode(); status > 0 {
+			return status, status >= 500
+		}
 	}
 	switch {
 	case errors.Is(err, ErrInvalidToken):
@@ -454,21 +464,27 @@ func verifyErrorFallbackText(status int) string {
 // renderVerifyError 渲染 TokenVerifier 的错误响应（#356）。
 //
 // 状态码面（缺口③）在前：classifyVerifyError 先探 StatusCode() 窄接口、
-// 再落哨兵分型，未实现者保持 401/403/500 历史行为。
+// 再落哨兵分型，未实现者保持 401/403/500 历史行为；>=500 的状态码同属
+// 校验后端故障（中#3——响应体正确之外必须保留 Error 日志），<=0 视为
+// 「未指定」落哨兵分型。本单点同供 SmartAuth 本地 JWT parse 失败路径复用
+// （低#8，与 BearerTokenAuth 三面同口径）。
 //
 // 文案面（缺口①）：命中哨兵的错误透传 %w 包装的细节文本（剥哨兵自身消息，
 // 纯 sentinel 回退恒定文案）；未命中哨兵的错误只用状态码对应的标准文案，
-// Error() 文本不进响应体——校验后端故障（500）照旧打 Error 日志，第三方
+// Error() 文本不进响应体——校验后端故障（5xx）照旧打 Error 日志，第三方
 // 库错误（如 IdP SDK 的响应体携带型错误）可能夹带内部细节，细节面的唯一
 // 入口是哨兵 %w 包装契约。需要「状态码 + 细节」组合时，业务自定义错误同时
 // 实现 StatusCode() 并经 %w 链挂哨兵即可（两正交面自动组合）。
 func renderVerifyError(ctx context.Context, c *app.RequestContext, path string, err error) {
 	status, backendFault := classifyVerifyError(err)
 	if backendFault {
-		// 校验后端故障：显式 500 + Error 日志，不把基础设施故障伪装成 401
-		// 触发客户端无意义地重试/轮换凭据（历史行为）；错误文本不进响应体。
+		// 校验后端故障：显式 5xx + Error 日志（中#3：状态码面 >=500 的自定义
+		// 错误同路——历史行为只覆盖哨兵兜底 500），不把基础设施故障伪装成
+		// 401 触发客户端无意义地重试/轮换凭据；错误文本不进响应体。文案走
+		// 统一回退单点——500 维持历史 "authentication error"，其余 5xx 用
+		// 标准原因短语（与状态码面的文案规则同源）。
 		authLog.CtxError(ctx, "token verifier error", "path", path, logx.ErrKey, err)
-		ErrorResp(c, status, "authentication error")
+		ErrorResp(c, status, verifyErrorFallbackText(status))
 		return
 	}
 	msg := ""
@@ -507,10 +523,10 @@ func renderVerifyError(ctx context.Context, c *app.RequestContext, path string, 
 //     按匿名放行）；随后用 SubjectExtractor 提取 Subject（默认仅
 //     Method/Path）。
 //     - verifier 模式：TokenVerifier.Verify(ctx, c, token) 出 Subject；
-//     错误渲染先探 StatusCode() int 状态码面（#356 缺口③），再落哨兵分型：
-//     ErrInvalidToken → 401，ErrForbidden → 403，其他 error → 500；哨兵
-//     %w 包装的细节文本透传进响应体（#356 缺口①）。Tolerant 模式验失败
-//     一律按匿名放行（#356 缺口②）。
+//     错误渲染先探 StatusCode() int 状态码面（#356 缺口③；>=500 视为校验
+//     后端故障打 Error 日志——中#3），再落哨兵分型：ErrInvalidToken → 401，
+//     ErrForbidden → 403，其他 error → 500；哨兵 %w 包装的细节文本透传进
+//     响应体（#356 缺口①）。Tolerant 模式验失败一律按匿名放行（#356 缺口②）。
 //  5. Subject 回填本次请求的 Method/Path 后注入 context（ctx +
 //     RequestContext 双写），下游经 SubjectFrom / SubjectFromRequestContext
 //     读取 principal 与 Claims。
