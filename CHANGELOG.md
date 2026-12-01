@@ -1,5 +1,11 @@
 
 
+## [v0.27.1] — 2026-12-02
+
+- feat(hmw): trace 贯穿选项面（middleware#366）——MiddlewareWith(opts ...HMWOption) 新入口（Middleware() 保留为零参委托，历史行为逐字不变）：WithTraceIDSource(fn) 注入链路权威 trace 提取器（ok=true 覆盖客户端头与自生成；OTel 场景注入 traceid.SpanTraceFromContext 即得 span 优先，双轨闭合；缺省 nil=零破坏）+ WithIDLength(n) 自生成 ID 长度可配（32 位 W3C 平台口径）。hmw 保持 otel-free（trace API 面归 tracing/traceid，R3 根依赖棘轮口径）。tracing 地板 v0.5.0 → v0.5.1（SpanTraceFromContext/NewIDWithLength 随发）。
+
+关联问题单：middleware#366。
+
 ## [v0.27.0] — 2026-12-02
 
 - feat(auth): BearerTokenAuth 三面增强（mw#365，oekit/middleware#356）：①verifier 细节透传——identity 契约的 %w 包装细节文本进入响应体（可自助修复的错误不再伪装成 401 墙），纯 sentinel 回退恒定文案向后兼容，非哨兵错误文本永不外泄；②WithAuthTolerant 可选认证——有 Bearer 就验、失败按匿名放行、成功照常注入身份，与 WithAuthDisabled（纯放行语义不变）/WithAuthSkipFunc 并列，构造期互斥校验；③状态码面——verifier 错误实现 StatusCode() int 窄接口时先于哨兵分型取状态码（errors.As 探面），未实现保持 401/403/500 历史行为。随车同地板 pkg v0.68.2
