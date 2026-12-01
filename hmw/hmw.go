@@ -28,7 +28,6 @@ func FromRequestContext(c *app.RequestContext) string {
 	return fmt.Sprintf("%v", v)
 }
 
-
 // HMWOption 定制 hmw 中间件行为（函数选项，仓规 XxxOption 形态）。
 type HMWOption func(*hmwOptions)
 

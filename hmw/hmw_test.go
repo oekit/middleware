@@ -155,7 +155,8 @@ func TestMiddlewareWith_IDLength(t *testing.T) {
 		t.Fatalf("WithIDLength(32) 生成长度 = %d，want 32", len(got))
 	}
 	for _, r := range got {
-		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f') {
+		isHex := (r >= '0' && r <= '9') || (r >= 'a' && r <= 'f')
+		if !isHex {
 			t.Fatalf("生成 ID %q 含非十六进制字符", got)
 		}
 	}
