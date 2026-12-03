@@ -19,7 +19,7 @@ require (
 	github.com/hertz-contrib/requestid v1.1.0
 	github.com/hertz-contrib/reverseproxy v1.0.6
 	github.com/hertz-contrib/sessions v1.0.3
-	github.com/larksuite/oapi-sdk-go/v3 v3.13.0
+	github.com/larksuite/oapi-sdk-go/v3 v3.14.0
 	github.com/oekit/authx v0.17.0
 	github.com/oekit/concurrency v0.43.0
 	github.com/oekit/core/transport/hertzbridge v0.1.1
