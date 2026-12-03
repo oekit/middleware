@@ -1,5 +1,11 @@
 
 
+## [v0.27.2] — 2026-12-04
+
+- fix(auth): StatusCode 面 5xx 错误补 Error 日志 + SmartAuth 本地 JWT 失败路径复用渲染单点（#370，第七轮审计 Lane3 中#3+低#8；backendFault 判据补 status>=500、parse 失败走 renderVerifyError 三面继承）；随车 pkg 地板 v0.69.0（BizError.StatusCode 家族接线消费面）
+
+关联问题单：middleware#370。
+
 ## [v0.27.1] — 2026-12-02
 
 - feat(hmw): trace 贯穿选项面（middleware#366）——MiddlewareWith(opts ...HMWOption) 新入口（Middleware() 保留为零参委托，历史行为逐字不变）：WithTraceIDSource(fn) 注入链路权威 trace 提取器（ok=true 覆盖客户端头与自生成；OTel 场景注入 traceid.SpanTraceFromContext 即得 span 优先，双轨闭合；缺省 nil=零破坏）+ WithIDLength(n) 自生成 ID 长度可配（32 位 W3C 平台口径）。hmw 保持 otel-free（trace API 面归 tracing/traceid，R3 根依赖棘轮口径）。tracing 地板 v0.5.0 → v0.5.1（SpanTraceFromContext/NewIDWithLength 随发）。
