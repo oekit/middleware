@@ -251,11 +251,11 @@ func TestDefaultMiddleware_OrderContract(t *testing.T) {
 			t.Fatalf("%s not found in default stack, names=%v", name, names)
 		}
 	}
-	if !(recovery < accesslog) {
+	if recovery >= accesslog {
 		t.Errorf("Recovery(index=%d) must be outside AccessLog(index=%d): panic 记录依赖 AccessLog 恢复点先产出再重抛, names=%v",
 			recovery, accesslog, names)
 	}
-	if !(accesslog < response) {
+	if accesslog >= response {
 		t.Errorf("AccessLog(index=%d) must be outside Response(index=%d): names=%v", accesslog, response, names)
 	}
 }
