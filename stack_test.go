@@ -3,7 +3,10 @@ package mw
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/http"
+	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -11,6 +14,8 @@ import (
 	"github.com/cloudwego/hertz/pkg/common/config"
 	"github.com/cloudwego/hertz/pkg/common/ut"
 	"github.com/cloudwego/hertz/pkg/route"
+	"github.com/prometheus/client_golang/prometheus"
+	"golang.org/x/time/rate"
 )
 
 func TestDefaultMiddleware_EmptyConfig(t *testing.T) {
@@ -203,5 +208,162 @@ func TestDefaultMiddleware_SkipPathsGlobReachResponse(t *testing.T) {
 	r = ut.PerformRequest(h, http.MethodGet, "/api/data", nil).Result()
 	if !bytes.Contains(r.Body(), []byte(`"code"`)) {
 		t.Fatalf("non-skip path should be wrapped: %s", r.Body())
+	}
+}
+
+// handlerFuncName 取中间件闭包的运行时符号名（白盒断言注册顺序用：栈内
+// 全是匿名闭包，无法经相等比较识别，符号名是唯一稳定标识）。
+func handlerFuncName(fn app.HandlerFunc) string {
+	return runtime.FuncForPC(reflect.ValueOf(fn).Pointer()).Name()
+}
+
+// TestDefaultMiddleware_OrderContract F5（P1）：默认栈顺序契约——
+// Recovery 在 AccessLog 之外（panic 记录依赖 AccessLog 恢复点产出
+// Panic=true，随后按原值重抛给 Recovery），AccessLog 在 Response 与
+// 所有业务/鉴权/限流/降载中间件之外（后注册的 h.Use 顺序即 inner 方向，
+// 拒绝路径不调 c.Next 也必须有访问记录）。此前 AccessLog 挂在栈尾
+// （Response 内侧），顺序契约无单源、换序即静默丢日志。
+func TestDefaultMiddleware_OrderContract(t *testing.T) {
+	stack := DefaultMiddleware(StackConfig{})
+	names := make([]string, len(stack))
+	for i, fn := range stack {
+		names[i] = handlerFuncName(fn)
+	}
+
+	find := func(sub string) int {
+		for i, n := range names {
+			if strings.Contains(n, sub) {
+				return i
+			}
+		}
+		return -1
+	}
+
+	recovery := find("RecoveryMiddleware")
+	accesslog := find("AccessLogMiddleware")
+	response := find("ResponseMiddleware")
+	for name, idx := range map[string]int{
+		"RecoveryMiddleware":  recovery,
+		"AccessLogMiddleware": accesslog,
+		"ResponseMiddleware":  response,
+	} {
+		if idx < 0 {
+			t.Fatalf("%s not found in default stack, names=%v", name, names)
+		}
+	}
+	if recovery >= accesslog {
+		t.Errorf("Recovery(index=%d) must be outside AccessLog(index=%d): panic 记录依赖 AccessLog 恢复点先产出再重抛, names=%v",
+			recovery, accesslog, names)
+	}
+	if accesslog >= response {
+		t.Errorf("AccessLog(index=%d) must be outside Response(index=%d): names=%v", accesslog, response, names)
+	}
+}
+
+// TestDefaultMiddleware_AccessLogCoversRejections F5（P1）：按契约「默认栈
+// 在前、业务/治理中间件追加在后」，限流 429、降载 503、认证 401 的拒绝
+// 路径都不调 c.Next，AccessLog 仍必须产出访问记录（sink 收到状态码）。
+func TestDefaultMiddleware_AccessLogCoversRejections(t *testing.T) {
+	newEngine := func(recs *[]AccessRecord, extra ...app.HandlerFunc) *route.Engine {
+		h := route.NewEngine(config.NewOptions([]config.Option{}))
+		for _, m := range DefaultMiddleware(StackConfig{
+			AccessLogOptions: []AccessLogOption{WithAccessLogSink(
+				func(_ context.Context, _ *app.RequestContext, rec AccessRecord) error {
+					*recs = append(*recs, rec)
+					return nil
+				})},
+		}) {
+			h.Use(m)
+		}
+		h.Use(extra...)
+		h.GET("/api", func(ctx context.Context, c *app.RequestContext) {
+			c.JSON(http.StatusOK, map[string]any{"ok": true})
+		})
+		return h
+	}
+
+	t.Run("rate limit 429", func(t *testing.T) {
+		var recs []AccessRecord
+		h := newEngine(&recs, RateLimitMiddleware(
+			WithRateLimit(rate.Limit(1), 1),
+			WithRateLimitKeyFunc(func(*app.RequestContext) string { return "k" }),
+		))
+		ut.PerformRequest(h, http.MethodGet, "/api", nil)
+		r := ut.PerformRequest(h, http.MethodGet, "/api", nil).Result()
+		if r.StatusCode() != http.StatusTooManyRequests {
+			t.Fatalf("status = %d, want 429", r.StatusCode())
+		}
+		if len(recs) != 2 || recs[1].Status != http.StatusTooManyRequests {
+			t.Fatalf("429 拒绝必须有访问记录（Status=429），got %+v", recs)
+		}
+	})
+
+	t.Run("shedding 503", func(t *testing.T) {
+		var recs []AccessRecord
+		h := newEngine(&recs, SheddingMiddleware(WithShedder(&fakeShedder{allowErr: errors.New("overloaded")})))
+		r := ut.PerformRequest(h, http.MethodGet, "/api", nil).Result()
+		if r.StatusCode() != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d, want 503", r.StatusCode())
+		}
+		if len(recs) != 1 || recs[0].Status != http.StatusServiceUnavailable {
+			t.Fatalf("503 拒绝必须有访问记录（Status=503），got %+v", recs)
+		}
+	})
+
+	t.Run("auth 401", func(t *testing.T) {
+		var recs []AccessRecord
+		h := newEngine(&recs, BearerTokenAuth(WithBearerToken("s3cret")))
+		r := ut.PerformRequest(h, http.MethodGet, "/api", nil).Result()
+		if r.StatusCode() != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want 401", r.StatusCode())
+		}
+		if len(recs) != 1 || recs[0].Status != http.StatusUnauthorized {
+			t.Fatalf("401 拒绝必须有访问记录（Status=401），got %+v", recs)
+		}
+	})
+}
+
+// TestDefaultMiddleware_DefaultSkipPathsNormalized F12（P2）：StackConfig{} 的
+// 零值豁免面必须三处一致——nil SkipPaths 在 StackConfig 层统一归一为
+// InfraPaths 后下发 AccessLog/Prometheus/Response。此前 Response 收到空清单
+// （/healthz 被包成 {"code":0,...}，探针按裸文本解析失败），AccessLog 按
+// 各自缺省兜底，三处口径靠各自实现巧合对齐。
+func TestDefaultMiddleware_DefaultSkipPathsNormalized(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	h := route.NewEngine(config.NewOptions([]config.Option{}))
+	for _, m := range DefaultMiddleware(StackConfig{
+		Prometheus: &PrometheusConfig{ServiceName: "svc", Registry: reg},
+	}) {
+		h.Use(m)
+	}
+	h.GET("/healthz", func(ctx context.Context, c *app.RequestContext) {
+		c.JSON(http.StatusOK, map[string]any{"status": "ok"})
+	})
+	h.GET("/api", func(ctx context.Context, c *app.RequestContext) {
+		c.JSON(http.StatusOK, map[string]any{"ok": true})
+	})
+
+	if r := ut.PerformRequest(h, http.MethodGet, "/healthz", nil).Result(); bytes.Contains(r.Body(), []byte(`"code"`)) {
+		t.Fatalf("/healthz 命中 StackConfig 缺省豁免面，不得被 Response 包壳：%s", r.Body())
+	}
+	if r := ut.PerformRequest(h, http.MethodGet, "/api", nil).Result(); !bytes.Contains(r.Body(), []byte(`"code"`)) {
+		t.Fatalf("业务路径仍应被统一包壳：%s", r.Body())
+	}
+
+	mfs, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("Gather: %v", err)
+	}
+	for _, mf := range mfs {
+		if mf.GetName() != "http_requests_total" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			for _, lp := range m.GetLabel() {
+				if lp.GetName() == "path" && lp.GetValue() == "/healthz" {
+					t.Fatal("缺省豁免面必须贯通 Prometheus：/healthz 不得计数")
+				}
+			}
+		}
 	}
 }

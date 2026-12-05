@@ -16,6 +16,7 @@ import (
 	"github.com/cloudwego/hertz/pkg/protocol/consts"
 	"github.com/cloudwego/hertz/pkg/route"
 	"github.com/oekit/logx"
+	ekiterrors "github.com/oekit/pkg/errors"
 )
 
 const testBearerToken = "test-bearer-token-12345"
@@ -1154,6 +1155,123 @@ func TestBearerTokenAuth_Verifier_ZeroStatusCodeFallsBackToSentinel(t *testing.T
 			body := string(c.Response.Body())
 			if !strings.Contains(body, tt.wantBody) {
 				t.Errorf("body = %s, want contains %q", body, tt.wantBody)
+			}
+		})
+	}
+}
+
+// TestBearerTokenAuth_Verifier_BizErrorMapperStatus F4（P1）：verifier 返回
+// pkg BizError（HTTPCode=0 = 未指定）时，状态码面 StatusCode() 给出 0，
+// 旧实现落哨兵兜底 500（同一错误经 mw.Fail 却是 401——两条出口语义分叉）。
+// 修法：StatusCode()<=0 且错误链上是 *errors.BizError 时，用既有
+// StatusMapper 从 BizCode 推导 HTTP 状态（与 writeBizError 单源），保留了
+// 「BizCode→HTTP 归 mapper」的契约；哨兵仍优先于 BizError（401/403 分型
+// 不被错误链上的业务码改写）。
+func TestBearerTokenAuth_Verifier_BizErrorMapperStatus(t *testing.T) {
+	cases := []struct {
+		name       string
+		err        error
+		wantCode   int
+		wantBody   string
+		wantErrLog bool
+	}{
+		{
+			name:     "biz 401 maps to 401 not 500",
+			err:      ekiterrors.NewBizError(401, "credential revoked"),
+			wantCode: consts.StatusUnauthorized,
+			// 未包装哨兵 → 状态码标准文案（BizError.Message 不进响应体）
+			wantBody: "unauthorized",
+		},
+		{
+			name:     "biz 403 maps to 403",
+			err:      ekiterrors.NewBizError(403, "account disabled"),
+			wantCode: consts.StatusForbidden,
+			wantBody: "forbidden",
+		},
+		{
+			name:     "biz 1001 falls to mapper default 400",
+			err:      ekiterrors.NewBizError(1001, "quota exceeded"),
+			wantCode: consts.StatusBadRequest,
+			wantBody: "bad request",
+		},
+		{
+			name:       "biz 500 is backend fault",
+			err:        ekiterrors.NewBizError(500, "idp unavailable"),
+			wantCode:   consts.StatusInternalServerError,
+			wantBody:   "authentication error",
+			wantErrLog: true,
+		},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			logCap := &verifyLogCapture{}
+			restore := swapAuthLog(logCap)
+			defer restore()
+			v := &fakeTokenVerifier{err: tt.err}
+			c := buildCtx("dynamic-token")
+			runBearerAuth(t, c, WithTokenVerifier(v))
+			assert.DeepEqual(t, tt.wantCode, c.Response.StatusCode())
+			if body := string(c.Response.Body()); !strings.Contains(body, tt.wantBody) {
+				t.Errorf("body = %s, want contains %q", body, tt.wantBody)
+			}
+			if got := logCap.hasErrLog(); got != tt.wantErrLog {
+				t.Errorf("CtxError = %v, want %v; log:\n%s", got, tt.wantErrLog, logCap.text())
+			}
+		})
+	}
+}
+
+// TestBearerTokenAuth_Verifier_SentinelBeatsBizError 哨兵优先于 BizError：
+// 错误链同时命中 ErrInvalidToken 与 *BizError（BizCode=500）时按哨兵 401
+// 分型——认证语义的 401/403 不被业务码改写（#356 分型语义保持）。
+func TestBearerTokenAuth_Verifier_SentinelBeatsBizError(t *testing.T) {
+	err := fmt.Errorf("%w: %w", ekiterrors.NewBizError(500, "lookup failed"), ErrInvalidToken)
+	v := &fakeTokenVerifier{err: err}
+	c := buildCtx("dynamic-token")
+	runBearerAuth(t, c, WithTokenVerifier(v))
+	assert.DeepEqual(t, consts.StatusUnauthorized, c.Response.StatusCode())
+}
+
+// TestBearerTokenAuth_401CarriesWWWAuthenticate F16（P2）：401 必须携带
+// WWW-Authenticate: Bearer（RFC 9110 §11.6.1 要求 401 带 challenge；
+// 缺头时客户端/网关无法识别认证 scheme，SDK 自动重试/刷新逻辑失灵）。
+// 覆盖缺头、静态 token 不匹配、verifier 哨兵失败、verifier BizError(401)
+// 四条 401 出口（渲染单点 renderVerifyError + 静态出口）。
+func TestBearerTokenAuth_401CarriesWWWAuthenticate(t *testing.T) {
+	cases := []struct {
+		name string
+		opts []BearerTokenOption
+	}{
+		{
+			name: "missing authorization header",
+			opts: []BearerTokenOption{WithBearerToken(testBearerToken)},
+		},
+		{
+			name: "static token mismatch",
+			opts: []BearerTokenOption{WithBearerToken(testBearerToken)},
+		},
+		{
+			name: "verifier sentinel invalid token",
+			opts: []BearerTokenOption{WithTokenVerifier(&fakeTokenVerifier{err: ErrInvalidToken})},
+		},
+		{
+			name: "verifier biz error 401",
+			opts: []BearerTokenOption{WithTokenVerifier(&fakeTokenVerifier{err: ekiterrors.NewBizError(401, "revoked")})},
+		},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			token := "dynamic-token"
+			if tt.name == "missing authorization header" {
+				token = ""
+			}
+			c := buildCtx(token)
+			runBearerAuth(t, c, tt.opts...)
+			if c.Response.StatusCode() != consts.StatusUnauthorized {
+				t.Fatalf("status = %d, want 401", c.Response.StatusCode())
+			}
+			if got := string(c.Response.Header.Peek("WWW-Authenticate")); got != "Bearer" {
+				t.Errorf("WWW-Authenticate = %q, want \"Bearer\"", got)
 			}
 		})
 	}

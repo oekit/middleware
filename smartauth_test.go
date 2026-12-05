@@ -1090,3 +1090,51 @@ func TestSmartAuth_ParseErrorThreeFaceMatrix(t *testing.T) {
 		})
 	}
 }
+
+// TestSmartAuth_401CarriesWWWAuthenticate F16（P2）：SmartAuth 的 401 出口
+// 同样携带 WWW-Authenticate: Bearer——网关立证失败与本地 JWT 缺头/解析
+// 失败两条路径。
+func TestSmartAuth_401CarriesWWWAuthenticate(t *testing.T) {
+	probe := &parseProbe{sub: Subject{UserID: "jwt-user"}}
+	trust := GatewayTrust{Secret: []byte("sec")}
+
+	t.Run("gateway attestation failed", func(t *testing.T) {
+		h := SmartAuth(probe.parse, &trust, WithSmartAuthMode(AuthModeGatewayOnly))
+		c := newTrustCtx(t, "GET", "/api/users", "203.0.113.7",
+			ut.Header{Key: "X-Auth-User-ID", Value: "admin"},
+		)
+		h(context.Background(), c)
+		if c.Response.StatusCode() != 401 {
+			t.Fatalf("status = %d, want 401", c.Response.StatusCode())
+		}
+		if got := string(c.Response.Header.Peek("WWW-Authenticate")); got != "Bearer" {
+			t.Errorf("WWW-Authenticate = %q, want \"Bearer\"", got)
+		}
+	})
+
+	t.Run("missing bearer", func(t *testing.T) {
+		h := SmartAuth(probe.parse, &trust, WithSmartAuthMode(AuthModeLocalOnly))
+		c := newTrustCtx(t, "GET", "/api/users", "203.0.113.7")
+		h(context.Background(), c)
+		if c.Response.StatusCode() != 401 {
+			t.Fatalf("status = %d, want 401", c.Response.StatusCode())
+		}
+		if got := string(c.Response.Header.Peek("WWW-Authenticate")); got != "Bearer" {
+			t.Errorf("WWW-Authenticate = %q, want \"Bearer\"", got)
+		}
+	})
+
+	t.Run("local parse sentinel failure", func(t *testing.T) {
+		h := SmartAuth((&parseProbe{err: fmt.Errorf("expired: %w", ErrInvalidToken)}).parse, &trust, WithSmartAuthMode(AuthModeLocalOnly))
+		c := newTrustCtx(t, "GET", "/api/users", "203.0.113.7",
+			ut.Header{Key: "Authorization", Value: "Bearer tok-1"},
+		)
+		h(context.Background(), c)
+		if c.Response.StatusCode() != 401 {
+			t.Fatalf("status = %d, want 401", c.Response.StatusCode())
+		}
+		if got := string(c.Response.Header.Peek("WWW-Authenticate")); got != "Bearer" {
+			t.Errorf("WWW-Authenticate = %q, want \"Bearer\"", got)
+		}
+	})
+}

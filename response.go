@@ -253,7 +253,15 @@ func init() {
 
 // SetStatusMapper 设置全局业务码 → HTTP 状态码映射器。
 // 应在服务初始化阶段（main 中、注册路由前）调用。
+//
+// nil 在设置期 fail-fast panic：映射器是所有错误出口（ErrorResp/
+// writeBizError）的必经函数指针，落库 nil 后每次错误响应都解引用 panic，
+// 错误出口自身变成断连（被 Recovery 兜住后原始错误信息全丢）——误配必须
+// 在启动期炸响，不是让错误处理层无声失效。
 func SetStatusMapper(m StatusMapper) {
+	if m == nil {
+		panic("mw.SetStatusMapper: nil status mapper, pass mw.DefaultStatusMapper or a concrete mapper")
+	}
 	statusMapper.Store(&m)
 }
 
@@ -278,6 +286,9 @@ func ErrorResp(c *app.RequestContext, code int, message string) {
 // writeBizError 是 Fail/FailWithData 共享的 BizError 写入逻辑：
 //   - body code 字段使用 BizCode（业务语义）
 //   - HTTP 状态码优先用 HTTPCode；为 0 时经 StatusMapper 从 BizCode 推导（向后兼容）
+//   - HTTPCode/映射结果非法（<100 或 >599）归一为 500 并打 Warn——非法
+//     状态码会被 Hertz 按异常处理（header.go 打 Warn 后仍写入非法值），
+//     网关/客户端可能整条丢弃或误判；错误响应自身必须始终是合法 HTTP 语义
 //   - data 为随错误返回的业务载荷（202 业务态场景；Fail 传 nil）
 //
 // bizErr 为 nil（typed-nil 防御，#95）时按 500 处理——直接解引用
@@ -290,6 +301,11 @@ func writeBizError(c *app.RequestContext, bizErr *errors.BizError, data any) {
 	httpCode := bizErr.HTTPCode
 	if httpCode == 0 {
 		httpCode = getStatusMapper()(bizErr.BizCode)
+	}
+	if httpCode < 100 || httpCode > 599 {
+		responseLog.Warn("biz error has invalid http status code, normalized to 500",
+			"biz_code", bizErr.BizCode, "http_code", bizErr.HTTPCode, "resolved", httpCode)
+		httpCode = 500
 	}
 	c.JSON(httpCode, Response{
 		Code: bizErr.BizCode, Data: data, Message: bizErr.Message, TraceID: hmw.FromRequestContext(c),

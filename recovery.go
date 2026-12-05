@@ -158,7 +158,30 @@ func RecoveryMiddleware(opts ...RecoveryOption) app.HandlerFunc {
 		_, err := handled(ctx, c)
 		var pv *chain.PanicError
 		if errors.As(err, &pv) {
-			cfg.ErrorHandler(c, pv.Value, pv.Stack)
+			cfg.writePanicResponse(ctx, c, pv)
 		}
 	}
+}
+
+// writePanicResponse 调用自定义 ErrorHandler 并隔离其 panic（F9）：ErrorHandler
+// 是用户注入的业务回调（自定义错误体/审计/二次上报都可能炸），其 panic 一旦
+// 逃逸即冲出 Recovery——Hertz 无默认 PanicHandler，客户端连接被冲垮且无任何
+// 响应/日志，原始 panic 的恢复成果全部作废。隔离后回退默认 500 响应并记
+// Error 日志（保留「ErrorHandler 已炸」这一关键信号）。
+func (cfg *RecoveryOptions) writePanicResponse(ctx context.Context, c *app.RequestContext, pv *chain.PanicError) {
+	defer func() {
+		if r := recover(); r != nil {
+			recoveryLog.CtxError(ctx, "panic error handler panicked, fallback to default 500",
+				logx.ErrKey, r,
+				"method", string(c.Method()),
+				"path", string(c.Request.URI().Path()))
+			// 兜底响应自身也做隔离：ErrorHandler 可能已部分写出响应，
+			// 二次写失败不得再让 panic 逃逸（否则本函数彻底失效）。
+			func() {
+				defer func() { _ = recover() }()
+				ErrorResp(c, 500, "internal server error")
+			}()
+		}
+	}()
+	cfg.ErrorHandler(c, pv.Value, pv.Stack)
 }

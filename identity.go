@@ -78,7 +78,9 @@ type TrustedIdentityConfig struct {
 	// 网关未注入用户名时 Username 留空。
 	UsernameHeader string
 	// RolesHeader 角色列表注入头（分隔符拼接的多角色）。默认
-	// "X-Auth-Role-IDs"。头整体缺失时 Roles 为 nil（合法：无角色用户）。
+	// "X-Auth-Role-IDs"。头整体缺失时 Roles 为 nil（合法：无角色用户）；
+	// 单值全空白（网关对无角色用户注入空串的形态）同样视同无角色。
+	// 同名多值按伪造 fail-closed 401（与 UserIDHeader 同口径，不合并）。
 	RolesHeader string
 	// RolesSeparator 角色头内的分隔符。默认 ","。
 	RolesSeparator string
@@ -168,13 +170,15 @@ const trustedClaimsRequestKey = "oekit_trusted_claims"
 //
 // # 每请求流程
 //
-//  0. UserIDHeader/UsernameHeader 出现同名多值（PeekAll>1）→ 按伪造直接 401
-//     （fail-closed，与 SmartAuth 网关立证同口径；不受 BadRoles 策略影响）
+//  0. UserIDHeader/UsernameHeader/RolesHeader 出现同名多值（PeekAll>1）→
+//     按伪造直接 401（fail-closed，与 SmartAuth 网关立证同口径；不受
+//     BadRoles 策略影响——角色头多值同样不合并/不取首值）
 //  1. UserIDHeader 无值 → Missing 策略（默认 401；AnonymousClaims 则
 //     注入 Anonymous=true 的显式匿名身份放行）
 //  2. RolesHeader 存在但解析出非法项（空值/"1,,2" 形态）→ BadRoles 策略
 //     （默认 401；BadRolesDrop 丢非法项 Warn 继续；BadRolesAnonymous
-//     降级匿名 Warn 继续）。头整体缺失不算失败（无角色用户）
+//     降级匿名 Warn 继续）。头整体缺失或**单值全空白**（网关注入
+//     `X-Auth-Role-IDs: ""` 的空串契约）不算失败——均视同「无角色用户」
 //  3. 解析产出 TrustedClaims（IsAdmin 按 AdminRoles/RoleMatcher 判定，
 //     字符串精确匹配、无数字强转）注入 ctx，c.Next(ctx)
 //
@@ -225,14 +229,19 @@ func hasMultiValueHeader(c *app.RequestContext, name string) bool {
 // parse 每请求一次的身份头解析。reject 为 true 时响应已写好（401），
 // 调用方不得再继续链路。
 func (r *resolvedTrustedIdentityConfig) parse(ctx context.Context, c *app.RequestContext) (TrustedClaims, bool) {
-	// 多值 UserID/Username 头按伪造直接拒（#299，与 SmartAuth 立证同口径）：
-	// 多值身份无法安全「取其一」——BadRoles 的 Drop/Anonymous 策略对身份头
-	// 不适用（丢弃/降级都可能把客户端伪造值当真实身份），因此恒 401。
-	if hasMultiValueHeader(c, r.userIDHeader) || hasMultiValueHeader(c, r.usernameHeader) {
+	// 多值 UserID/Username/Roles 头按伪造直接拒（#299 身份头口径，角色头
+	// 同口径补齐）：多值信任头无法安全「取其一」——网关 append 注入时客户端
+	// 自带的 X-Auth-Role-IDs: admin 成为首值，合并/取首值即提权。BadRoles 的
+	// Drop/Anonymous 策略对多值同样不适用（丢弃/降级都可能把客户端伪造值当
+	// 真实身份/角色），因此恒 401，与 SmartAuth 立证口径对齐。
+	if hasMultiValueHeader(c, r.userIDHeader) ||
+		hasMultiValueHeader(c, r.usernameHeader) ||
+		hasMultiValueHeader(c, r.rolesHeader) {
 		identityLog.CtxWarn(ctx, "trusted identity headers have multiple values, rejected",
 			"path", string(c.Path()),
 			"user_id_header", r.userIDHeader,
-			"username_header", r.usernameHeader)
+			"username_header", r.usernameHeader,
+			"roles_header", r.rolesHeader)
 		ErrorResp(c, 401, "unauthorized")
 		return TrustedClaims{}, true
 	}
@@ -274,11 +283,21 @@ func (r *resolvedTrustedIdentityConfig) parse(ctx context.Context, c *app.Reques
 }
 
 // parseRoles 解析角色头。头整体缺失 → (nil, 0)（合法：无角色用户）；
-// 头存在但含非法项（空值/空项）→ badItems 计数（是否丢弃/拒载由策略定）。
-// 同名多值头逐个并入解析。
+// 单值且全空白 → (nil, 0)（F6：网关注入契约里 `X-Auth-Role-IDs: ""`
+// 表示无角色，不是脏数据——空串被当非法项会被 BadRolesReject 默认拦成
+// 401，无角色用户整层不可用）；其余含非法项（空项/空值）→ badItems 计数
+// （是否丢弃/拒载由策略定）。
+//
+// 多值头不在此处理：parse 已在入口按伪造 fail-closed 拒载（角色头与 UID
+// 同口径，F1）。
 func (r *resolvedTrustedIdentityConfig) parseRoles(c *app.RequestContext) (roles []string, badItems int) {
 	values := c.Request.Header.PeekAll(r.rolesHeader)
 	if len(values) == 0 {
+		return nil, 0
+	}
+	// 单值全空白 = 无角色（F6）。仅限「整个头值空白」；"1,,2"、"," 这类
+	// 结构非法形态仍走 badItems（非法非空值不得静默变无角色）。
+	if len(values) == 1 && strings.TrimSpace(string(values[0])) == "" {
 		return nil, 0
 	}
 	for _, raw := range values {

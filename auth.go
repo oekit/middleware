@@ -10,6 +10,7 @@ import (
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/oekit/authx/identity"
 	"github.com/oekit/logx"
+	ekiterrors "github.com/oekit/pkg/errors"
 )
 
 // authLog 是认证中间件的 scoped logger（平台契约 §3）。
@@ -398,11 +399,16 @@ func cutBearerToken(header string) (string, bool) {
 //     TokenVerifier「后端故障 5xx + Error 日志」契约对状态码面失守；
 //   - 状态码 <= 0 = 错误未表达有效 HTTP 语义（pkg BizError HTTPCode=0 的
 //     「未指定」契约：BizCode→HTTP 推导归 StatusMapper 这一运行时动态面，
-//     错误自身不背）→ 落哨兵分型，与未实现该接口的错误同路径，0 永不直接
-//     当 HTTP 状态码写出。
+//     错误自身不背）→ 哨兵优先分型；未命中哨兵但错误链上是
+//     *errors.BizError 时，用 StatusMapper 从其 BizCode 推导（与
+//     Fail/writeBizError 同一映射单源——同一 BizError 走 mw.Fail 是 401/403、
+//     走 verifier 不得变 500 的契约分叉由此消除）；mapper 输出非法
+//     （不在 100..599）按 500 校验后端故障兜底，0 永不直接当 HTTP 状态码写出。
 //
-// 未命中（或状态码面未表达有效值）按哨兵分型：ErrInvalidToken → 401、
-// ErrForbidden → 403、其他 → 500（校验后端故障），历史行为不变。
+// 未命中（或状态码面未表达有效值、且无 BizError）按哨兵分型：
+// ErrInvalidToken → 401、ErrForbidden → 403、其他 → 500（校验后端故障），
+// 历史行为不变。哨兵优先于 BizError：错误链两者皆有时认证语义的 401/403
+// 不被业务码改写（#356 分型语义保持）。
 func classifyVerifyError(err error) (status int, backendFault bool) {
 	var sc interface{ StatusCode() int }
 	if errors.As(err, &sc) {
@@ -410,14 +416,22 @@ func classifyVerifyError(err error) (status int, backendFault bool) {
 			return status, status >= 500
 		}
 	}
+	// 哨兵优先：401/403 分型不被错误链上并存的业务码改写。
 	switch {
 	case errors.Is(err, ErrInvalidToken):
 		return 401, false
 	case errors.Is(err, ErrForbidden):
 		return 403, false
-	default:
-		return 500, true
 	}
+	// pkg BizError HTTPCode=0（未指定）：BizCode→HTTP 归 StatusMapper
+	// （与 Fail/writeBizError 单源）。mapper 输出非法按 500 后端故障。
+	var bizErr *ekiterrors.BizError
+	if errors.As(err, &bizErr) && bizErr != nil {
+		if status := getStatusMapper()(bizErr.BizCode); status >= 100 && status <= 599 {
+			return status, status >= 500
+		}
+	}
+	return 500, true
 }
 
 // verifyErrorDetail 提取哨兵包装错误携带的细节文本（#356 缺口①）。
@@ -461,6 +475,18 @@ func verifyErrorFallbackText(status int) string {
 	return "authentication error"
 }
 
+// writeUnauthorized 写 401 响应并携带 WWW-Authenticate: Bearer（F16）。
+//
+// RFC 9110 §11.6.1 要求 401 响应带 challenge；本包认证面只有 Bearer 一种
+// scheme（静态 token / TokenVerifier / SmartAuth 本地 JWT / 网关立证），
+// 故固定 "Bearer"、不引入 realm 选项——需要 realm 的部署在反向代理层补充
+// （多 realm 是同一端点多认证域的形态，超出本包「单认证面」契约）。
+// 客户端/SDK 靠该头识别 scheme 触发凭据刷新/重试；缺头时只能盲猜。
+func writeUnauthorized(c *app.RequestContext) {
+	c.Response.Header.Set("WWW-Authenticate", "Bearer")
+	ErrorResp(c, 401, "unauthorized")
+}
+
 // renderVerifyError 渲染 TokenVerifier 的错误响应（#356）。
 //
 // 状态码面（缺口③）在前：classifyVerifyError 先探 StatusCode() 窄接口、
@@ -494,6 +520,10 @@ func renderVerifyError(ctx context.Context, c *app.RequestContext, path string, 
 	}
 	if msg == "" {
 		msg = verifyErrorFallbackText(status)
+	}
+	if status == 401 {
+		// 401 统一携带 WWW-Authenticate: Bearer（F16，RFC 9110 §11.6.1）。
+		c.Response.Header.Set("WWW-Authenticate", "Bearer")
 	}
 	ErrorResp(c, status, msg)
 }
@@ -603,7 +633,7 @@ func BearerTokenAuth(opts ...BearerTokenOption) app.HandlerFunc {
 				c.Next(ctx)
 				return
 			}
-			ErrorResp(c, 401, "unauthorized")
+			writeUnauthorized(c)
 			return
 		}
 
@@ -636,7 +666,7 @@ func BearerTokenAuth(opts ...BearerTokenOption) app.HandlerFunc {
 					c.Next(ctx)
 					return
 				}
-				ErrorResp(c, 401, "unauthorized")
+				writeUnauthorized(c)
 				return
 			}
 			sub = cfg.SubjectExtractor(c)

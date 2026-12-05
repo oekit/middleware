@@ -172,6 +172,15 @@ func (t GatewayTrust) trustLoopback() bool {
 // 签名不覆盖的头就是链上可篡改的头（Authorized 不被覆盖的话，链上加一行
 // X-Auth-Authorized: 1 就能跳过本地 RBAC）。uid/uri/时间戳入串：签名绑定
 // 身份与端点，同一签名换用户或换路径重放都会失配。
+//
+// # 路径归一化（F16 文档说明，不改路径处理）
+//
+// requestURI 取**请求行原文**，本包不做 path.Clean/归一化："/internal/../admin"
+// 与 "/internal/admin" 是两个不同的规范串。网关签名侧必须用同一份原始 URI
+// ——若链路中存在会归一化路径的代理/框架，「同源原文」不成立时签名恒失配；
+// 同理 SkipPaths/路由匹配看到的是框架归一化后的 c.Path()，与签名面判断的
+// 原文路径可能不一致。要求：网关与服务之间路径保持原样透传（或两侧都在
+// 同一层归一化后再签名/校验），不要一侧 Clean、另一侧原文。
 func GatewayCanonical(t GatewayTrust, c *app.RequestContext) string {
 	n := t.headerNames()
 	return strings.Join([]string{
@@ -615,7 +624,7 @@ func SmartAuth(parse JWTParseFunc, trust *GatewayTrust, opts ...SmartAuthOption)
 				// 安全信号，#184 定版，与 AuthModeAuto 常量注释的承诺对齐）。
 				smartAuthLog.CtxWarn(ctx, "gateway trust verification failed",
 					"path", path, "remote", c.RemoteAddr().String())
-				ErrorResp(c, 401, "unauthorized")
+				writeUnauthorized(c)
 				return
 			}
 			// AuthModeAuto 且未呈现立证：落本地 JWT 兜底（信任头已剥净，
@@ -629,7 +638,7 @@ func SmartAuth(parse JWTParseFunc, trust *GatewayTrust, opts ...SmartAuthOption)
 		if !attested {
 			token, ok := cutBearerToken(string(c.GetHeader("Authorization")))
 			if !ok {
-				ErrorResp(c, 401, "unauthorized")
+				writeUnauthorized(c)
 				return
 			}
 			s, err := parse(ctx, token)

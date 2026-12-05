@@ -16,6 +16,10 @@ type StackConfig struct {
 	// pathx.MatchesPath glob——`*` 单段不跨 "/"，"/internal/**" 豁免整棵
 	// 子树，"/health*" 匹配同段前缀。同一份清单单点传入，不会出现
 	// AccessLog 跳过而 Response 仍包壳（或反之）。
+	//
+	// 缺省语义（F12）：nil = 未设置 → mw.InfraPaths() 兜底（标准探活/监控
+	// 端点零日志、零指标、零包壳），在 StackConfig 层统一归一后下发三处；
+	// 显式传（含非 nil 空切片 = 一条不跳）原样覆盖缺省。
 	SkipPaths []string
 
 	// Prometheus 指标配置（middleware#16，nil = 维持零指标，行为与现状一致）。
@@ -39,7 +43,32 @@ type StackConfig struct {
 	AccessLogOptions []AccessLogOption
 }
 
-// DefaultMiddleware 返回标准化中间件栈：TraceID → Recovery → Response → AccessLog。
+// DefaultMiddleware 返回标准化中间件栈：
+// Prometheus（可选）→ TraceID → Recovery → AccessLog → Response。
+//
+// # 顺序契约（F5）
+//
+// 中间件的注册顺序即 outer→inner。默认栈给出唯一合法基序，业务/治理
+// 中间件一律**追加在默认栈之后**（它们落在 AccessLog 内层，拒绝路径
+// 不调 c.Next 也会被记录）：
+//
+//	h.Use(mw.DefaultMiddleware(mw.StackConfig{})...) // outer
+//	h.Use(mw.RateLimitMiddleware(...))               // inner：429 有访问记录
+//	h.Use(mw.SheddingMiddleware(...))                // inner：503 有访问记录
+//	h.Use(mw.BearerTokenAuth(...))                   // inner：401 有访问记录
+//
+// 完整 outer→inner 表与「换序丢什么」见包文档 doc.go；两条硬约束：
+//   - AccessLog 在 Response 与所有业务/鉴权/限流/降载中间件之外——拒绝
+//     请求不调 c.Next，AccessLog 在其内层时零日志零 sink；
+//   - AccessLog 在 Recovery 之内——panic 请求靠 AccessLog 恢复点产出
+//     Panic=true 记录后按原值重抛给 Recovery（#20）。
+//
+// panic 状态码约定：AccessLog 在恢复点记录时响应尚未写出（Recovery 在
+// 其外层，随后才写错误体），状态码按 500 记。自定义 Recovery 注册在默认
+// 栈**之外**（更外层）时同样按 500 记——自定义状态码以 Recovery 自身
+// 日志/响应为准；自定义 Recovery 注册在默认栈**之内**（内层）时先于
+// AccessLog 捕获 panic，AccessLog 按其写出的状态码记录（Panic 标记为
+// false，panic 观测以 Recovery 日志为准）。
 //
 // # 适用边界（#18）
 //
@@ -81,8 +110,9 @@ type StackConfig struct {
 // 顺序说明：
 //   - TraceID 生成 trace_id 并注入 context（供后续所有中间件与 handler 使用）
 //   - Recovery 捕获 handler panic（引擎无默认 PanicHandler，缺失则 panic 直接断连）
+//   - AccessLog 记录请求日志（含 trace_id；AccessLogOptions 可追加落库 sink / 脱敏）——
+//     panic 恢复点先产出记录再重抛，panic 记录固定按 500（契约见上）
 //   - Response 包装响应格式（从 context 读取 trace_id 写入响应体；DisableResponseWrap 时不挂）
-//   - AccessLog 记录请求日志（含 trace_id；AccessLogOptions 可追加落库 sink / 脱敏）
 //
 // 只要安全下限、不需要统一包壳/访问日志时用 MinimalMiddleware。
 //
@@ -90,30 +120,47 @@ type StackConfig struct {
 // 中间件保证挂栈首（精确耗时），SkipPaths 单点传入；nil = 维持零指标。
 // 旧两步写法（NewPrometheusMetrics + 手动 h.Use 在前）保留可用。
 func DefaultMiddleware(cfg StackConfig) []app.HandlerFunc {
-	// 预分配：Prometheus(1) + TraceID(2) + Recovery(1) + Response(1) + AccessLog(1) = 6
+	// 预分配：Prometheus(1) + TraceID(2) + Recovery(1) + AccessLog(1) + Response(1) = 6
 	// Recovery 必须在栈内：hertz 引擎级 recover 仅在 PanicHandler 非nil 时
 	// 生效而 server.New 不设默认值——无 Recovery 的 handler panic 直接断连
 	// （客户端 connection reset，无 500/无统一错误体/无 access log）
+	// SkipPaths 单点归一（F12）：nil = 未设置 → InfraPaths 缺省兜底；显式
+	// 传（含非 nil 空切片 = 一条不跳）原样下发三处（Prometheus/AccessLog/
+	// Response）。此前三处各自兜底，Response 收到 nil 清单不跳过任何路径
+	// （/healthz 被包壳），AccessLog/Prometheus 各自回落 InfraPaths——同一份
+	// StackConfig 的豁免面在栈内不一致。
+	skipPaths := withInfraPathsDefault(cfg.SkipPaths)
+
 	stack := make([]app.HandlerFunc, 0, 6)
 	if cfg.Prometheus != nil {
 		pcfg := *cfg.Prometheus
 		if pcfg.SkipPaths == nil {
-			pcfg.SkipPaths = cfg.SkipPaths // SkipPaths 单点传入，杜绝两处不一致
+			pcfg.SkipPaths = skipPaths // 归一后的清单单点传入，杜绝两处不一致
 		}
 		stack = append(stack, NewPrometheusMetrics(pcfg).Middleware())
 	}
 	stack = append(stack, hmw.Middleware()...)
 	stack = append(stack, RecoveryMiddleware())
+	// AccessLog 必须在 Response 与所有业务/鉴权/限流/降载中间件之外
+	// （F5 顺序契约）：h.Use 的注册顺序即 outer→inner，治理中间件拒绝时
+	// 不调 c.Next——AccessLog 若在其内层，429/503/401 零日志零 sink。
+	// 同时 AccessLog 必须在 Recovery 之内：panic 请求靠 AccessLog 恢复点
+	// 产出 Panic=true 记录并按原值重抛给 Recovery（#20）。
+	alOpts := make([]AccessLogOption, 0, 1+len(cfg.AccessLogOptions))
+	alOpts = append(alOpts, func(o *AccessLogOptions) {
+		// 显式赋值（含非 nil 空切片）而非 WithAccessLogSkipPaths(paths...)：
+		// 后者零参 append 保持 nil，会被 AccessLog 的缺省兜底重新填成
+		// InfraPaths，显式「一条不跳」语义丢失（#252 同族边界）。
+		o.SkipPaths = append([]string{}, skipPaths...)
+	})
+	alOpts = append(alOpts, cfg.AccessLogOptions...)
+	stack = append(stack, AccessLogMiddleware(alOpts...))
 	if !cfg.DisableResponseWrap {
 		// SkipPaths 贯通全栈（#15）：/metrics、健康探针、OpenAPI 等
 		// 不能被 {"code":0,...} 信封包裹的端点，一键栈即可正确服务——
 		// Response 命中跳过路径时整请求不包装（原实现只喂给 AccessLog）
-		stack = append(stack, ResponseMiddleware(WithSkipPaths(cfg.SkipPaths...)))
+		stack = append(stack, ResponseMiddleware(WithSkipPaths(skipPaths...)))
 	}
-	alOpts := make([]AccessLogOption, 0, 1+len(cfg.AccessLogOptions))
-	alOpts = append(alOpts, WithAccessLogSkipPaths(cfg.SkipPaths...))
-	alOpts = append(alOpts, cfg.AccessLogOptions...)
-	stack = append(stack, AccessLogMiddleware(alOpts...))
 	return stack
 }
 
