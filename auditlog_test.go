@@ -1560,3 +1560,35 @@ func TestBufferedAuditSink_OnDropPanicLoopSurvives(t *testing.T) {
 		t.Fatalf("OnDrop calls = %d, want 4（OnDrop panic 后循环必须继续消费）", got)
 	}
 }
+
+// TestAuditLogMiddleware_RedactPathPrefixes F15（P2）：审计路径与 accesslog
+// 同语义的脱敏选项——「URL 路径即凭证」的 webhook 路由（{token} 段）默认
+// 精确记录（审计面可回溯），但落库/外送审计系统时 token 会随事件进入
+// 存储体系；显式声明前缀后只保留前缀 + "/***"。
+//
+// 审计面匹配仍用原始路径（脱敏不改变审计覆盖面）。
+func TestAuditLogMiddleware_RedactPathPrefixes(t *testing.T) {
+	collected := &collectingAuditSink{}
+	h := server.New(
+		server.WithHostPorts("127.0.0.1:0"),
+		server.WithDisablePrintRoute(true),
+	)
+	h.Use(AuditLogMiddleware(
+		WithAuditLogPaths("/webhook/**"),
+		WithAuditLogRedactPathPrefixes("/webhook/alert"),
+		WithAuditLogSink(collected.sinkFunc),
+	))
+	h.POST("/webhook/alert/:token", func(ctx context.Context, c *app.RequestContext) {
+		c.JSON(200, map[string]string{"ok": "1"})
+	})
+
+	ut.PerformRequest(h.Engine, "POST", "/webhook/alert/tk-123", nil)
+
+	events := collected.snapshot()
+	if len(events) != 1 {
+		t.Fatalf("expected 1 audit event, got %d (%+v)", len(events), events)
+	}
+	if events[0].Path != "/webhook/alert/***" {
+		t.Fatalf("event path = %q, want /webhook/alert/***（token 段必须脱敏）", events[0].Path)
+	}
+}

@@ -13,6 +13,7 @@ import (
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/oekit/concurrency/async"
 	"github.com/oekit/logx"
+	"github.com/oekit/middleware/chainmw"
 	"github.com/oekit/middleware/hmw"
 	"github.com/oekit/pkg/convert"
 	"github.com/oekit/pkg/errors"
@@ -39,8 +40,11 @@ type AuditEvent struct {
 	Action string
 	// Method HTTP 方法。
 	Method string
-	// Path 请求路径（原始路径，未脱敏——审计面要求精确可回溯，与 accesslog
-	// 的脱敏口径相反）。
+	// Path 请求路径（原始路径，默认不脱敏——审计面要求精确可回溯，与
+	// accesslog 的缺省口径相反）。「URL 路径即凭证」的路由（webhook/{token}
+	// 类）需要落库脱敏时经 WithAuditLogRedactPathPrefixes 显式声明前缀：
+	// 命中前缀的 Path 只保留前缀 + "/***"，与 accesslog RedactPathPrefixes
+	// 同语义（审计面匹配仍用原始路径）。
 	Path string
 	// Status 响应状态码。panic 请求按 Recovery 缺省 500 记（对齐 accesslog
 	// #20 口径）。
@@ -153,6 +157,15 @@ type AuditLogOptions struct {
 	// 合规场景：审计面禁采网络维度）。IPFunc/UAFunc 显式注入不受影响
 	// （显式配置优先于开关）。
 	OmitClientFields bool
+
+	// RedactPathPrefixes 是审计事件 Path 的脱敏前缀列表（F15，语义对齐
+	// accesslog WithAccessLogRedactPathPrefixes）：命中前缀的路径只保留
+	// 前缀本身、其余替换为 "/***"——「URL 路径即凭证」的路由
+	// （webhook/{token} 类）整条落库会让 token 作为调用凭证进入审计存储
+	// 体系。缺省为空 = 不脱敏（审计面精确可回溯是默认口径）。
+	// 审计面匹配（AuditedPaths/AuditedMethods）仍用原始路径，脱敏不影响
+	// 审计覆盖面。
+	RedactPathPrefixes []string
 }
 
 // AuditLogOption 配置 AuditLogMiddleware。
@@ -319,6 +332,25 @@ func WithAuditLogOmitClientFields() AuditLogOption {
 	}
 }
 
+// WithAuditLogRedactPathPrefixes 声明审计事件 Path 的脱敏前缀（F15，
+// 语义对齐 WithAccessLogRedactPathPrefixes）：命中前缀的路径只保留前缀 +
+// "/***"，其余段不落审计存储——webhook/{token} 类「URL 路径即凭证」的
+// 路由整条落库会让 token 进入审计体系。前缀按字节匹配；前缀恰好等于
+// 完整路径视为无敏感尾段，原样保留。审计面匹配仍用原始路径（脱敏不改变
+// 审计覆盖面）。
+//
+// 可多次调用追加。缺省不脱敏（审计面精确可回溯）。
+//
+//	mw.AuditLogMiddleware(
+//	    mw.WithAuditLogPaths("/webhook/**"),
+//	    mw.WithAuditLogRedactPathPrefixes("/webhook/alert"),
+//	)
+func WithAuditLogRedactPathPrefixes(prefixes ...string) AuditLogOption {
+	return func(o *AuditLogOptions) {
+		o.RedactPathPrefixes = append(o.RedactPathPrefixes, prefixes...)
+	}
+}
+
 // auditConfig 是启动期解析完毕的审计配置（请求热路径零重复解析）。
 type auditConfig struct {
 	auditedPaths []string
@@ -334,6 +366,8 @@ type auditConfig struct {
 	uaFunc           func(ctx context.Context, c *app.RequestContext) string
 	extraFunc        func(ctx context.Context, c *app.RequestContext) map[string]string
 	omitClientFields bool
+	// redactPathPrefixes 是 Path 脱敏前缀（F15；请求热路径零解析）。
+	redactPathPrefixes []string
 }
 
 func newAuditConfig(opts ...AuditLogOption) *auditConfig {
@@ -384,17 +418,18 @@ func newAuditConfig(opts ...AuditLogOption) *auditConfig {
 		}
 	}
 	cfg := &auditConfig{
-		auditedPaths:     append([]string(nil), o.AuditedPaths...),
-		auditedMethods:   auditedMethods,
-		sinks:            o.Sinks,
-		logger:           o.Logger,
-		whoFunc:          o.WhoFunc,
-		actionFunc:       o.ActionFunc,
-		bizCodeFunc:      o.BizCodeFunc,
-		ipFunc:           o.IPFunc,
-		uaFunc:           o.UAFunc,
-		extraFunc:        o.ExtraFunc,
-		omitClientFields: o.OmitClientFields,
+		auditedPaths:       append([]string(nil), o.AuditedPaths...),
+		auditedMethods:     auditedMethods,
+		sinks:              o.Sinks,
+		logger:             o.Logger,
+		whoFunc:            o.WhoFunc,
+		actionFunc:         o.ActionFunc,
+		bizCodeFunc:        o.BizCodeFunc,
+		ipFunc:             o.IPFunc,
+		uaFunc:             o.UAFunc,
+		extraFunc:          o.ExtraFunc,
+		omitClientFields:   o.OmitClientFields,
+		redactPathPrefixes: append([]string(nil), o.RedactPathPrefixes...),
 	}
 	if cfg.whoFunc == nil {
 		cfg.whoFunc = defaultAuditWho
@@ -450,6 +485,9 @@ func defaultAuditAction(_ context.Context, c *app.RequestContext) string {
 //     AuditedPaths 取交集（path 命中且 method 命中才产出事件）；缺省不
 //     调用 = 不过滤（现有行为）。`WithAuditLogPaths("/**")` + 写方法清单
 //     即「全写操作审计」，读流量（GET/HEAD）不进审计面
+//   - WithAuditLogRedactPathPrefixes 可选路径脱敏（F15，语义同 accesslog）：
+//     webhook/{token} 类「URL 路径即凭证」路由只落前缀 + "/***"；缺省不
+//     脱敏（审计面精确可回溯）
 //   - panic 请求同样产出事件（Status 按 Recovery 缺省 500 记，Panic=true
 //     标记），随后按原值重抛给外层 Recovery——对齐 accesslog #20 口径；
 //     挂载位置须在 Recovery 之后（DefaultMiddleware 栈序）
@@ -540,7 +578,7 @@ func auditEventOf(ctx context.Context, c *app.RequestContext, cfg *auditConfig, 
 		Who:     auditHookCall(ctx, "who", func() string { return cfg.whoFunc(ctx, c) }),
 		Action:  auditHookCall(ctx, "action", func() string { return cfg.actionFunc(ctx, c) }),
 		Method:  string(c.Method()),
-		Path:    string(c.Path()),
+		Path:    chainmw.RedactPath(string(c.Path()), cfg.redactPathPrefixes),
 		Status:  status,
 		BizCode: auditHookCall(ctx, "biz_code", func() int64 { return cfg.bizCodeFunc(ctx, c) }),
 		Latency: time.Since(start),
