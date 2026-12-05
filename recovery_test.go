@@ -193,3 +193,28 @@ func TestRecoveryMiddleware_EvilErrorPanicValue(t *testing.T) {
 		t.Error("error handler should have been invoked (#138)")
 	}
 }
+
+// TestRecoveryMiddleware_CustomHandlerPanicIsolated F9（P2）：自定义
+// ErrorHandler 自身 panic 不得逃逸出 Recovery（Hertz 无默认 PanicHandler，
+// 逃逸即连接冲垮、无响应无日志）。修法：ErrorHandler 调用外包 defer
+// recover，失败回退默认 500 并经 logger 记一条。
+func TestRecoveryMiddleware_CustomHandlerPanicIsolated(t *testing.T) {
+	h := server.New(
+		server.WithHostPorts("127.0.0.1:0"),
+		server.WithDisablePrintRoute(true),
+	)
+	h.Use(RecoveryMiddleware(WithRecoveryErrorHandler(func(c *app.RequestContext, _ any, _ string) {
+		panic("custom error handler exploded")
+	})))
+	h.GET("/boom", func(_ context.Context, c *app.RequestContext) {
+		panic("biz panic")
+	})
+
+	w := ut.PerformRequest(h.Engine, "GET", "/boom", nil)
+	if w.Code != 500 {
+		t.Fatalf("status = %d, want 500 (handler panic 隔离后回退默认 500)", w.Code)
+	}
+	if !strings.Contains(w.Body.String(), "internal server error") {
+		t.Errorf("fallback body = %s, want contains 'internal server error'", w.Body.String())
+	}
+}
