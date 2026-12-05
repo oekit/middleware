@@ -602,3 +602,43 @@ func TestTrustedHeadersIdentity_DuplicateRolesPolicyIndependent(t *testing.T) {
 		}
 	}
 }
+
+// TestTrustedHeadersIdentity_EmptyRolesHeaderOK F6（P1）：网关对无角色用户
+// 注入 `X-Auth-Role-IDs: ""`（单值空串/全空白）是合法形态——视同「无
+// 角色」，不是脏数据，不得 401。此前空串单值走 BadRolesReject 判 401，
+// 无角色用户被整层拦死。
+func TestTrustedHeadersIdentity_EmptyRolesHeaderOK(t *testing.T) {
+	for _, v := range []string{"", " ", "   ", "\t"} {
+		t.Run("value="+v, func(t *testing.T) {
+			h, probe := newIdentityEngine(t, TrustedIdentityConfig{AdminRoles: []string{"admin"}})
+			r := ut.PerformRequest(h, http.MethodGet, "/whoami", nil,
+				ut.Header{Key: "X-Auth-User-ID", Value: "u-42"},
+				ut.Header{Key: "X-Auth-Role-IDs", Value: v},
+			).Result()
+			if r.StatusCode() != http.StatusOK {
+				t.Fatalf("status = %d, want 200 (blank single-value roles header = no roles), body=%s", r.StatusCode(), r.Body())
+			}
+			claims, ok := probe.load()
+			if !ok {
+				t.Fatal("handler should receive claims")
+			}
+			if claims.Roles != nil || claims.IsAdmin {
+				t.Errorf("claims = %+v, want nil Roles / IsAdmin=false", claims)
+			}
+		})
+	}
+}
+
+// TestTrustedHeadersIdentity_BlankRolesDelimiterStillRejected F6 边界：
+// 「全空白」只豁免纯空白/空串形态；分隔符形态（","）仍是非法非空值，
+// BadRolesReject 照旧 401——否则「空项列表」与「无角色」的语义被混同。
+func TestTrustedHeadersIdentity_BlankRolesDelimiterStillRejected(t *testing.T) {
+	h, _ := newIdentityEngine(t, TrustedIdentityConfig{})
+	r := ut.PerformRequest(h, http.MethodGet, "/whoami", nil,
+		ut.Header{Key: "X-Auth-User-ID", Value: "u-42"},
+		ut.Header{Key: "X-Auth-Role-IDs", Value: ","},
+	).Result()
+	if r.StatusCode() != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401 (delimiter-only roles header is invalid, not blank), body=%s", r.StatusCode(), r.Body())
+	}
+}
