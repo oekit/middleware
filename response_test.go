@@ -3,6 +3,8 @@ package mw
 import (
 	"context"
 	"encoding/json"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/oekit/middleware/hmw"
@@ -364,3 +366,52 @@ func TestResponseMiddleware_NoDoubleWrapWhenBracesInString(t *testing.T) {
 }
 
 // --- L7: RateLimitMiddlewareWithLimiter 显式生命周期 ---
+
+// TestSetStatusMapper_NilPanics F10（P2）：SetStatusMapper(nil) 是构造/设置
+// 期误配——允许落库后，ErrorResp/writeBizError 每次调用都经 getStatusMapper
+// 解引用 nil 函数指针直接 panic，错误出口自身变成 500 断连（被 Recovery
+// 兜住后原始错误信息全丢）。fail-fast 在设置期炸响。
+func TestSetStatusMapper_NilPanics(t *testing.T) {
+	defer func() {
+		if r := recover(); r == nil {
+			t.Error("SetStatusMapper(nil) should panic at configuration time (fail-fast)")
+		}
+	}()
+	SetStatusMapper(nil)
+}
+
+// TestWriteBizError_InvalidHTTPCodeFallsBackTo500 F10（P2）：BizError 显式
+// HTTPCode 非法（<100 或 >599）时不得原样写出（非法状态码行被 Hertz/
+// 网关按异常处理），归一到 500 并打 Warn——body code/message 保持业务值。
+func TestWriteBizError_InvalidHTTPCodeFallsBackTo500(t *testing.T) {
+	for _, code := range []int{-1, 1, 99, 600, 999} {
+		t.Run("http_code="+strconv.Itoa(code), func(t *testing.T) {
+			cap := &accessLogCapture{}
+			old := responseLog
+			responseLog = cap
+			t.Cleanup(func() { responseLog = old })
+
+			c := app.NewContext(0)
+			writeBizError(c, bizerrors.NewBizErrorWithStatus(40001, code, "bad status"), nil)
+
+			assert.DeepEqual(t, consts.StatusInternalServerError, c.Response.StatusCode())
+			var got Response
+			if err := json.Unmarshal(c.Response.Body(), &got); err != nil {
+				t.Fatalf("body = %s, unmarshal: %v", c.Response.Body(), err)
+			}
+			if got.Code != 40001 || got.Message != "bad status" {
+				t.Errorf("body code/message = %d/%q, want 40001/\"bad status\"", got.Code, got.Message)
+			}
+			if out := cap.text(); !strings.Contains(out, "WARN") || !strings.Contains(out, "invalid http status code") {
+				t.Errorf("非法 HTTPCode 必须打 Warn, got: %q", out)
+			}
+		})
+	}
+}
+
+// TestWriteBizError_ValidHTTPCodeKept 合法显式 HTTPCode 原样写出（不误伤）。
+func TestWriteBizError_ValidHTTPCodeKept(t *testing.T) {
+	c := app.NewContext(0)
+	writeBizError(c, bizerrors.NewBizErrorWithStatus(40901, 409, "conflict"), nil)
+	assert.DeepEqual(t, 409, c.Response.StatusCode())
+}
