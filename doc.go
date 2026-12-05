@@ -6,8 +6,9 @@
 //
 // # 组件总览
 //
-//   - DefaultMiddleware  — 一键标准栈（TraceID → Recovery → Response → AccessLog，零指标强制；
-//     StackConfig.DisableResponseWrap 响应自管形态、AccessLogOptions 透传落库 sink）
+//   - DefaultMiddleware  — 一键标准栈（Prometheus(可选) → TraceID → Recovery → AccessLog → Response，零指标强制；
+//     StackConfig.DisableResponseWrap 响应自管形态、AccessLogOptions 透传落库 sink；
+//     顺序契约见下方「中间件顺序契约」）
 //   - MinimalMiddleware  — 最小安全栈（TraceID → Recovery；零指标/零日志，供自定义栈下限）
 //   - chainmw 子包 — transport 感知的框架无关中间件内核（github.com/oekit/middleware/chainmw；
 //     AccessLog/Recovery/MetadataPropagate——本包 Recovery/AccessLog 为其薄壳，kitex 桥接复用同一份实现）
@@ -60,7 +61,43 @@
 //	for _, m := range mw.DefaultMiddleware(mw.StackConfig{SkipPaths: []string{"/healthz"}}) {
 //	    h.Use(m)
 //	}
-//	// 顺序: TraceID → Recovery → Response → AccessLog
+//	// 顺序: Prometheus(可选) → TraceID → Recovery → AccessLog → Response
+//
+// # 中间件顺序契约（唯一参考，F5）
+//
+// Hertz 的注册顺序即 outer→inner：外层先进入、后收到 c.Next 返回。正确的
+// outer→inner 基序（业务/治理中间件一律追加在默认栈之后）：
+//
+//	Prometheus(可选) → TraceID → Recovery → AccessLog → Response
+//	  → AuditLog → Auth(BearerTokenAuth/SmartAuth/TrustedHeadersIdentity)
+//	  → RateLimit → Shedding → 业务 handler
+//
+// 每条约束与「换序丢什么」：
+//
+//   - Prometheus 最前：要精确记录含后续中间件耗时的端到端延迟；放在后面
+//     只统计到内层耗时。
+//   - TraceID 在 AccessLog 之前：访问日志的 trace_id 字段来自这里，换序
+//     则 access log 的 trace_id 恒为空。
+//   - Recovery 在 AccessLog 之外：AccessLog 在 panic 恢复点先产出
+//     Panic=true 记录再按原值重抛给 Recovery（#20）；换序（AccessLog 在
+//     Recovery 外）panic 先被 Recovery 吃掉，AccessLog 只看到普通 500 响应
+//     （Panic 标记丢失）。panic 记录的状态码固定按 500：AccessLog 恢复点
+//     时 Recovery 尚未写出响应——自定义 Recovery 的实际状态码以 Recovery
+//     自身日志/响应为准。
+//   - AccessLog 在 Response 与所有业务/鉴权/限流/降载中间件之外：拒绝路径
+//     （RateLimit 429、Shedding 503、Auth 401/403）不调 c.Next，AccessLog
+//     在其内层时零日志零 sink——故障期最需要访问记录的时刻恰好失明。
+//     把治理中间件注册在默认栈**之前**（h.Use 顺序提前）即破坏本约束，
+//     库无法补救其拒绝路径；此时需自行在拒绝分支记录。
+//   - Response 在业务 handler 之外、AccessLog 之内：响应包壳需要包裹业务
+//     输出；AccessLog 只看最终状态码，两者相对顺序不影响记录。
+//   - AuditLog 在身份中间件之后（who 取值依赖 TrustedClaims）、在默认栈
+//     之后：审计面显式声明制，拒绝路径不产生业务事件；AccessLog 负责
+//     全量访问留痕。
+//
+// 自定义栈（手拼 MinimalMiddleware 或完全自建）必须保持同一基序；只要求
+// 「访问日志覆盖拒绝请求」的最小安全组合是 DefaultMiddleware + 其后的
+// 治理/鉴权中间件（如上）。
 //
 // # 适用边界：响应体自管的服务（#18）
 //
