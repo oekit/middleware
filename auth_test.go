@@ -1231,3 +1231,48 @@ func TestBearerTokenAuth_Verifier_SentinelBeatsBizError(t *testing.T) {
 	runBearerAuth(t, c, WithTokenVerifier(v))
 	assert.DeepEqual(t, consts.StatusUnauthorized, c.Response.StatusCode())
 }
+
+// TestBearerTokenAuth_401CarriesWWWAuthenticate F16（P2）：401 必须携带
+// WWW-Authenticate: Bearer（RFC 9110 §11.6.1 要求 401 带 challenge；
+// 缺头时客户端/网关无法识别认证 scheme，SDK 自动重试/刷新逻辑失灵）。
+// 覆盖缺头、静态 token 不匹配、verifier 哨兵失败、verifier BizError(401)
+// 四条 401 出口（渲染单点 renderVerifyError + 静态出口）。
+func TestBearerTokenAuth_401CarriesWWWAuthenticate(t *testing.T) {
+	cases := []struct {
+		name string
+		opts []BearerTokenOption
+	}{
+		{
+			name: "missing authorization header",
+			opts: []BearerTokenOption{WithBearerToken(testBearerToken)},
+		},
+		{
+			name: "static token mismatch",
+			opts: []BearerTokenOption{WithBearerToken(testBearerToken)},
+		},
+		{
+			name: "verifier sentinel invalid token",
+			opts: []BearerTokenOption{WithTokenVerifier(&fakeTokenVerifier{err: ErrInvalidToken})},
+		},
+		{
+			name: "verifier biz error 401",
+			opts: []BearerTokenOption{WithTokenVerifier(&fakeTokenVerifier{err: ekiterrors.NewBizError(401, "revoked")})},
+		},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			token := "dynamic-token"
+			if tt.name == "missing authorization header" {
+				token = ""
+			}
+			c := buildCtx(token)
+			runBearerAuth(t, c, tt.opts...)
+			if c.Response.StatusCode() != consts.StatusUnauthorized {
+				t.Fatalf("status = %d, want 401", c.Response.StatusCode())
+			}
+			if got := string(c.Response.Header.Peek("WWW-Authenticate")); got != "Bearer" {
+				t.Errorf("WWW-Authenticate = %q, want \"Bearer\"", got)
+			}
+		})
+	}
+}

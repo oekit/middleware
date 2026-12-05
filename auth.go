@@ -475,6 +475,18 @@ func verifyErrorFallbackText(status int) string {
 	return "authentication error"
 }
 
+// writeUnauthorized 写 401 响应并携带 WWW-Authenticate: Bearer（F16）。
+//
+// RFC 9110 §11.6.1 要求 401 响应带 challenge；本包认证面只有 Bearer 一种
+// scheme（静态 token / TokenVerifier / SmartAuth 本地 JWT / 网关立证），
+// 故固定 "Bearer"、不引入 realm 选项——需要 realm 的部署在反向代理层补充
+// （多 realm 是同一端点多认证域的形态，超出本包「单认证面」契约）。
+// 客户端/SDK 靠该头识别 scheme 触发凭据刷新/重试；缺头时只能盲猜。
+func writeUnauthorized(c *app.RequestContext) {
+	c.Response.Header.Set("WWW-Authenticate", "Bearer")
+	ErrorResp(c, 401, "unauthorized")
+}
+
 // renderVerifyError 渲染 TokenVerifier 的错误响应（#356）。
 //
 // 状态码面（缺口③）在前：classifyVerifyError 先探 StatusCode() 窄接口、
@@ -508,6 +520,10 @@ func renderVerifyError(ctx context.Context, c *app.RequestContext, path string, 
 	}
 	if msg == "" {
 		msg = verifyErrorFallbackText(status)
+	}
+	if status == 401 {
+		// 401 统一携带 WWW-Authenticate: Bearer（F16，RFC 9110 §11.6.1）。
+		c.Response.Header.Set("WWW-Authenticate", "Bearer")
 	}
 	ErrorResp(c, status, msg)
 }
@@ -617,7 +633,7 @@ func BearerTokenAuth(opts ...BearerTokenOption) app.HandlerFunc {
 				c.Next(ctx)
 				return
 			}
-			ErrorResp(c, 401, "unauthorized")
+			writeUnauthorized(c)
 			return
 		}
 
@@ -650,7 +666,7 @@ func BearerTokenAuth(opts ...BearerTokenOption) app.HandlerFunc {
 					c.Next(ctx)
 					return
 				}
-				ErrorResp(c, 401, "unauthorized")
+				writeUnauthorized(c)
 				return
 			}
 			sub = cfg.SubjectExtractor(c)
