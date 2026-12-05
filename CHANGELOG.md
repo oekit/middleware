@@ -1,5 +1,9 @@
 
 
+## [v0.28.0] — 2026-12-05
+
+- fix: R6 深度审计修复——F1 角色头同名多值 fail-closed（堵客户端注入 admin 提权，与 UID/Username 同口径）；F6 单值空角色头视同无角色；F4 verifier BizError(HTTPCode=0) 经 StatusMapper 推导（401 不再误判 500）；F5 默认栈顺序契约（AccessLog 覆盖尾随 429/503/401）+ doc outer→inner 表；F9 自定义 Recovery ErrorHandler panic 隔离；F10 SetStatusMapper(nil) fail-fast + 非法 HTTPCode 归一 500；F12 StackConfig 统一归一豁免面（/healthz 不再被包壳）；F15 新增 WithAuditLogRedactPathPrefixes 审计路径脱敏；F16 401 统一携带 WWW-Authenticate: Bearer。
+
 ## [v0.27.2] — 2026-12-04
 
 - fix(auth): StatusCode 面 5xx 错误补 Error 日志 + SmartAuth 本地 JWT 失败路径复用渲染单点（#370，第七轮审计 Lane3 中#3+低#8；backendFault 判据补 status>=500、parse 失败走 renderVerifyError 三面继承）；随车 pkg 地板 v0.69.0（BizError.StatusCode 家族接线消费面）
