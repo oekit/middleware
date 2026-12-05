@@ -25,7 +25,7 @@ require (
 	github.com/oekit/core/transport/hertzbridge v0.1.1
 	github.com/oekit/logx v0.14.0
 	github.com/oekit/metrics v0.4.3
-	github.com/oekit/registry v0.11.2
+	github.com/oekit/registry v0.11.3
 	github.com/oekit/tracing v0.5.1
 	github.com/prometheus/client_golang v1.25.0
 	github.com/swaggo/http-swagger v1.3.4
