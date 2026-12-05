@@ -16,6 +16,10 @@ type StackConfig struct {
 	// pathx.MatchesPath glob——`*` 单段不跨 "/"，"/internal/**" 豁免整棵
 	// 子树，"/health*" 匹配同段前缀。同一份清单单点传入，不会出现
 	// AccessLog 跳过而 Response 仍包壳（或反之）。
+	//
+	// 缺省语义（F12）：nil = 未设置 → mw.InfraPaths() 兜底（标准探活/监控
+	// 端点零日志、零指标、零包壳），在 StackConfig 层统一归一后下发三处；
+	// 显式传（含非 nil 空切片 = 一条不跳）原样覆盖缺省。
 	SkipPaths []string
 
 	// Prometheus 指标配置（middleware#16，nil = 维持零指标，行为与现状一致）。
@@ -120,11 +124,18 @@ func DefaultMiddleware(cfg StackConfig) []app.HandlerFunc {
 	// Recovery 必须在栈内：hertz 引擎级 recover 仅在 PanicHandler 非nil 时
 	// 生效而 server.New 不设默认值——无 Recovery 的 handler panic 直接断连
 	// （客户端 connection reset，无 500/无统一错误体/无 access log）
+	// SkipPaths 单点归一（F12）：nil = 未设置 → InfraPaths 缺省兜底；显式
+	// 传（含非 nil 空切片 = 一条不跳）原样下发三处（Prometheus/AccessLog/
+	// Response）。此前三处各自兜底，Response 收到 nil 清单不跳过任何路径
+	// （/healthz 被包壳），AccessLog/Prometheus 各自回落 InfraPaths——同一份
+	// StackConfig 的豁免面在栈内不一致。
+	skipPaths := withInfraPathsDefault(cfg.SkipPaths)
+
 	stack := make([]app.HandlerFunc, 0, 6)
 	if cfg.Prometheus != nil {
 		pcfg := *cfg.Prometheus
 		if pcfg.SkipPaths == nil {
-			pcfg.SkipPaths = cfg.SkipPaths // SkipPaths 单点传入，杜绝两处不一致
+			pcfg.SkipPaths = skipPaths // 归一后的清单单点传入，杜绝两处不一致
 		}
 		stack = append(stack, NewPrometheusMetrics(pcfg).Middleware())
 	}
@@ -136,14 +147,19 @@ func DefaultMiddleware(cfg StackConfig) []app.HandlerFunc {
 	// 同时 AccessLog 必须在 Recovery 之内：panic 请求靠 AccessLog 恢复点
 	// 产出 Panic=true 记录并按原值重抛给 Recovery（#20）。
 	alOpts := make([]AccessLogOption, 0, 1+len(cfg.AccessLogOptions))
-	alOpts = append(alOpts, WithAccessLogSkipPaths(cfg.SkipPaths...))
+	alOpts = append(alOpts, func(o *AccessLogOptions) {
+		// 显式赋值（含非 nil 空切片）而非 WithAccessLogSkipPaths(paths...)：
+		// 后者零参 append 保持 nil，会被 AccessLog 的缺省兜底重新填成
+		// InfraPaths，显式「一条不跳」语义丢失（#252 同族边界）。
+		o.SkipPaths = append([]string{}, skipPaths...)
+	})
 	alOpts = append(alOpts, cfg.AccessLogOptions...)
 	stack = append(stack, AccessLogMiddleware(alOpts...))
 	if !cfg.DisableResponseWrap {
 		// SkipPaths 贯通全栈（#15）：/metrics、健康探针、OpenAPI 等
 		// 不能被 {"code":0,...} 信封包裹的端点，一键栈即可正确服务——
 		// Response 命中跳过路径时整请求不包装（原实现只喂给 AccessLog）
-		stack = append(stack, ResponseMiddleware(WithSkipPaths(cfg.SkipPaths...)))
+		stack = append(stack, ResponseMiddleware(WithSkipPaths(skipPaths...)))
 	}
 	return stack
 }

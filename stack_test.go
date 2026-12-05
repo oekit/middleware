@@ -14,6 +14,7 @@ import (
 	"github.com/cloudwego/hertz/pkg/common/config"
 	"github.com/cloudwego/hertz/pkg/common/ut"
 	"github.com/cloudwego/hertz/pkg/route"
+	"github.com/prometheus/client_golang/prometheus"
 	"golang.org/x/time/rate"
 )
 
@@ -320,4 +321,49 @@ func TestDefaultMiddleware_AccessLogCoversRejections(t *testing.T) {
 			t.Fatalf("401 拒绝必须有访问记录（Status=401），got %+v", recs)
 		}
 	})
+}
+
+// TestDefaultMiddleware_DefaultSkipPathsNormalized F12（P2）：StackConfig{} 的
+// 零值豁免面必须三处一致——nil SkipPaths 在 StackConfig 层统一归一为
+// InfraPaths 后下发 AccessLog/Prometheus/Response。此前 Response 收到空清单
+// （/healthz 被包成 {"code":0,...}，探针按裸文本解析失败），AccessLog 按
+// 各自缺省兜底，三处口径靠各自实现巧合对齐。
+func TestDefaultMiddleware_DefaultSkipPathsNormalized(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	h := route.NewEngine(config.NewOptions([]config.Option{}))
+	for _, m := range DefaultMiddleware(StackConfig{
+		Prometheus: &PrometheusConfig{ServiceName: "svc", Registry: reg},
+	}) {
+		h.Use(m)
+	}
+	h.GET("/healthz", func(ctx context.Context, c *app.RequestContext) {
+		c.JSON(http.StatusOK, map[string]any{"status": "ok"})
+	})
+	h.GET("/api", func(ctx context.Context, c *app.RequestContext) {
+		c.JSON(http.StatusOK, map[string]any{"ok": true})
+	})
+
+	if r := ut.PerformRequest(h, http.MethodGet, "/healthz", nil).Result(); bytes.Contains(r.Body(), []byte(`"code"`)) {
+		t.Fatalf("/healthz 命中 StackConfig 缺省豁免面，不得被 Response 包壳：%s", r.Body())
+	}
+	if r := ut.PerformRequest(h, http.MethodGet, "/api", nil).Result(); !bytes.Contains(r.Body(), []byte(`"code"`)) {
+		t.Fatalf("业务路径仍应被统一包壳：%s", r.Body())
+	}
+
+	mfs, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("Gather: %v", err)
+	}
+	for _, mf := range mfs {
+		if mf.GetName() != "http_requests_total" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			for _, lp := range m.GetLabel() {
+				if lp.GetName() == "path" && lp.GetValue() == "/healthz" {
+					t.Fatal("缺省豁免面必须贯通 Prometheus：/healthz 不得计数")
+				}
+			}
+		}
+	}
 }
