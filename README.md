@@ -20,7 +20,7 @@ go get github.com/oekit/middleware@v0.28.0
 
 | 包 | import 路径 | 做什么 |
 |---|---|---|
-| `mw`（模块根包） | `github.com/oekit/middleware` | `DefaultMiddleware` 一键标准栈：TraceID → Recovery → Response → AccessLog（零指标强制；`DisableResponseWrap` 响应自管形态、`AccessLogOptions` 透传落库 sink）；`MinimalMiddleware` 最小安全栈（TraceID → Recovery）；另有 Prometheus 指标/RateLimit/BearerTokenAuth/SmartAuth+SmartRBAC 双模式认证鉴权/I18n/Fail/Shedding 等 |
+| `mw`（模块根包） | `github.com/oekit/middleware` | `DefaultMiddleware` 一键标准栈：TraceID → Recovery → Response → AccessLog（零指标强制；`DisableResponseWrap` 响应自管形态、`AccessLogOptions` 透传落库 sink）；`MinimalMiddleware` 最小安全栈（TraceID → Recovery）；另有 Prometheus 指标/RateLimit/BearerTokenAuth/SmartAuth+SmartRBAC 双模式认证鉴权/I18n/Fail/Shedding 等；RateLimit 另支持按 key 动态配额（`WithRateLimitRateFunc` 逐请求解析每分钟配额与突发容量，配额变更即时生效） |
 | `chainmw` | `github.com/oekit/middleware/chainmw` | transport 感知的框架无关中间件（core/chain 内核）：`AccessLog`/`Recovery`/`MetadataPropagate`——根包 mw 栈复用其内核（薄壳），kitex 经 ToKitex 桥接同步获得同等能力 |
 | `contrib` | `github.com/oekit/middleware/contrib` | hertz-contrib 桥接：JWT/Sessions/Swagger/CSRF/pprof/Debug/Gzip/ETag/BasicAuth/ReverseProxy/Sentinel/Lark |
 | `hmw` | `github.com/oekit/middleware/hmw` | requestid/trace_id 注入 RequestContext 与标准 context |

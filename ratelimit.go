@@ -9,10 +9,14 @@ import (
 
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/oekit/concurrency/ratelimit"
+	"github.com/oekit/logx"
 	"github.com/oekit/pkg/convert"
 	"github.com/oekit/pkg/pathx"
 	"golang.org/x/time/rate"
 )
+
+// rateLimitLog 带 component 属性的 scoped logger（平台契约 §3）。
+var rateLimitLog = logx.Delegating("middleware-ratelimit")
 
 // RateLimitOptions 是限流中间件的配置。
 type RateLimitOptions struct {
@@ -56,6 +60,28 @@ type RateLimitOptions struct {
 	// （状态码/响应体/头），返回后由中间件 Abort 终止链路。
 	// 为 nil 时走默认 ErrorResp(c, 429, "too many requests")。
 	OnReject func(c *app.RequestContext, retryAfter time.Duration)
+
+	// RateFunc 按请求解析本次配额（#396）——按 key 动态配额的入口。
+	//
+	// nil（缺省）⇒ 配额固定：走 WithRateLimit 设置的 Rate/Burst（既有行为，
+	// 零改动）。
+	//
+	// 非 nil ⇒ 每次请求按本函数解析出的 (perMin, burst) 判定：perMin 是
+	// 「每分钟请求数」，burst 是突发容量（0 ⇒ 取 perMin，即允许一整分钟的
+	// 配额一次性突发）。令牌桶的每秒速率按 perMin/60 折算（不按整数秒取整
+	// ——取整会让低配额档位的实际速率明显偏高）。
+	//
+	// 配额随请求变化即时生效（换桶语义）：(perMin, burst) 变了即换桶、不
+	// 保留旧桶余量；没变即复用旧桶、保留余量（与 concurrency 速率热更同款）。
+	//
+	// 动态配额走 concurrency KeyedLimiterOf 的组合入口
+	// AllowWithRateWithRetryAfter（concurrency#443）：速率热更判定与容量护栏
+	// 判定在同一次锁内完成，容量护栏拒绝显式化为 overCap——消费方不必再靠
+	// CurrentRate 反解「同速率已登记 vs 表满拒绝」的二义。
+	//
+	// ⚠️ perMin <= 0 或 burst < 0 视为配置错误，**首次解析即 panic**（fail-fast，
+	// 不静默退化成「永久全拒」——那会让线上流量被无声拦死）。
+	RateFunc func(c *app.RequestContext) (perMin int, burst int)
 }
 
 // RateLimitOption 配置 RateLimitMiddleware。
@@ -150,6 +176,32 @@ func WithRateLimitOnReject(fn func(c *app.RequestContext, retryAfter time.Durati
 	}
 }
 
+// WithRateLimitRateFunc 设置按请求解析动态配额的函数（#396，按 key 动态配额）。
+//
+// fn 返回 (perMin, burst)：perMin 是「每分钟请求数」，burst 是突发容量
+// （0 ⇒ 取 perMin，即允许一整分钟的配额一次性突发）。每次请求解析一次，
+// 配额随请求变化即时生效（换桶语义：配额变了即换桶、不保留旧桶余量）。
+//
+// 典型用法：按用户档位/套餐等级给不同客户不同的每分钟配额——
+//
+//	mw.RateLimitMiddleware(
+//	    mw.WithRateLimitRateFunc(func(c *app.RequestContext) (int, int) {
+//	        plan := loadPlan(c)
+//	        return plan.QuotaPerMin, plan.Burst
+//	    }),
+//	)
+//
+// ⚠️ 动态模式下**不需要** WithRateLimit（配额由本函数逐请求决定）；两者同时
+// 设置时以本函数为准。
+//
+// ⚠️ fn 返回 perMin <= 0 或 burst < 0 会在首次解析该请求时 panic（配置错误
+// 当场暴露，不静默退化成「永久全拒」）。
+func WithRateLimitRateFunc(fn func(c *app.RequestContext) (perMin int, burst int)) RateLimitOption {
+	return func(o *RateLimitOptions) {
+		o.RateFunc = fn
+	}
+}
+
 func newRateLimitOptions(opts ...RateLimitOption) *RateLimitOptions {
 	cfg := &RateLimitOptions{
 		LimiterTTL: 10 * time.Minute,
@@ -179,6 +231,10 @@ func newRateLimitOptions(opts ...RateLimitOption) *RateLimitOptions {
 // Rate/Burst 必须通过 WithRateLimit 设置（否则所有请求都会被 429），
 // 未设置时在构造阶段直接 panic。
 //
+// 动态配额模式（#396）：设置 WithRateLimitRateFunc 后配额由该函数逐请求解析，
+// 此时**不要求** WithRateLimit（固定配额的 Rate/Burst 仅作占位）；配额变更
+// 即时生效（换桶语义）。见 WithRateLimitRateFunc。
+//
 // 生命周期说明：内部 KeyedLimiter 的过期清理 goroutine 随进程生命周期
 // 存活 —— Hertz 中间件没有 Close 钩子，本函数无法自动停止它。每个中间件
 // 实例只常驻一个清理 goroutine（每 LimiterTTL/2 tick 一次，空闲开销极小）；
@@ -201,12 +257,22 @@ func newRateLimitOptions(opts ...RateLimitOption) *RateLimitOptions {
 //	))
 func RateLimitMiddleware(opts ...RateLimitOption) app.HandlerFunc {
 	cfg := newRateLimitOptions(opts...)
-	if cfg.Rate <= 0 || cfg.Burst <= 0 {
+	// 动态配额模式（#396）：配额由 WithRateLimitRateFunc 逐请求解析，不要求
+	// WithRateLimit——固定配额的 Rate/Burst 在此模式下只是占位。
+	if cfg.RateFunc == nil && (cfg.Rate <= 0 || cfg.Burst <= 0) {
 		panic("mw.RateLimitMiddleware: rate/burst not configured, call WithRateLimit(rate, burst) first")
 	}
 
 	keyed := ratelimit.NewKeyedLimiter(func() ratelimit.Limiter {
-		return ratelimit.NewTokenBucket(cfg.Rate, cfg.Burst)
+		// 动态模式下本工厂只作占位：真正生效的桶由
+		// AllowWithRateWithRetryAfter 的 newBucket 按本次解析出的配额建。
+		// 但占位工厂仍可能被库内路径调用（Get 遇未登记 key 会用 factory 建桶
+		// 并登记），故必须**不 panic**：未配 Rate/Burst 时用不限速率的桶兜底
+		// （rps=0 即不限速），配了则照配。
+		if cfg.Rate > 0 && cfg.Burst > 0 {
+			return ratelimit.NewTokenBucket(cfg.Rate, cfg.Burst)
+		}
+		return ratelimit.NewTokenBucket(0, 1)
 	}, cfg.LimiterTTL)
 
 	return newRateLimitHandler(keyed, cfg)
@@ -219,6 +285,10 @@ func RateLimitMiddleware(opts ...RateLimitOption) app.HandlerFunc {
 // Rate/Burst 已内建于 keyed 的工厂函数，options 仅用于配置 KeyFunc、
 // SkipPaths、响应头、拒绝钩子等请求侧行为（默认按 client IP 限流）。
 // keyed 为 nil 时 panic。
+//
+// 动态配额模式（#396）：设置 WithRateLimitRateFunc 后直接用调用方那个 keyed
+// （不新建、不替换），动态桶由组合入口安装进同一个 keyed——调用方仍持有唯一
+// 引用，Close 语义不变。
 //
 // 使用方式：
 //
@@ -251,7 +321,13 @@ type tokensPeeker interface {
 }
 
 // newRateLimitHandler 构建限流处理函数（RateLimitMiddleware/WithLimiter 共用）。
+//
+// 两条路径互斥：RateFunc 为 nil ⇒ 固定配额（既有行为，逐字不变）；非 nil ⇒
+// 动态配额（#396，按 key 动态配额）。
 func newRateLimitHandler(keyed *ratelimit.KeyedLimiter, cfg *RateLimitOptions) app.HandlerFunc {
+	if cfg.RateFunc != nil {
+		return newDynamicRateLimitHandler(keyed, cfg)
+	}
 	return func(ctx context.Context, c *app.RequestContext) {
 		// 白名单路径整请求绕过限流：不占配额、不写限流响应头。
 		if len(cfg.SkipPaths) > 0 && pathx.MatchesPath(cfg.SkipPaths, string(c.Request.URI().Path())) {
@@ -281,6 +357,105 @@ func newRateLimitHandler(keyed *ratelimit.KeyedLimiter, cfg *RateLimitOptions) a
 		}
 		ErrorResp(c, 429, "too many requests")
 	}
+}
+
+// newDynamicRateLimitHandler 构建动态配额路径的处理函数（#396，按 key 动态配额）。
+//
+// 判定走 concurrency KeyedLimiterOf 的组合入口 AllowWithRateWithRetryAfter
+// （concurrency#443）：「速率热更判定 + 容量护栏判定」收在同一次锁内，且
+// overCap 被显式化——消费方不必再靠 CurrentRate 反解「同档位已登记 vs 表满
+// 拒绝新 key」的二义（两次调用之间的窗口会被并发换速撕开 ⇒ 误判成表满拒绝
+// ⇒ 回 60s 保守建议而不是真实 wait）。
+//
+// 换桶语义：速率元数据（token）不变 ⇒ 复用旧桶、保留余量；变了 ⇒ 换桶、
+// 不保留旧桶余量——与 concurrency 速率热更同款。
+func newDynamicRateLimitHandler(keyed *ratelimit.KeyedLimiter, cfg *RateLimitOptions) app.HandlerFunc {
+	return func(ctx context.Context, c *app.RequestContext) {
+		// 白名单路径整请求绕过限流：不占配额、不写限流响应头（同固定配额路径）。
+		if len(cfg.SkipPaths) > 0 && pathx.MatchesPath(cfg.SkipPaths, string(c.Request.URI().Path())) {
+			c.Next(ctx)
+			return
+		}
+
+		key := cfg.KeyFunc(c)
+		perMin, burst := normalizeRateQuota(cfg.RateFunc(c))
+		// token 是 (perMin, burst) 的组合指纹（不是真实速率，见 rateQuotaToken）。
+		token := rateQuotaToken(perMin, burst)
+		// 每秒速率 = perMin/60（不按整数秒取整——rate.Every(time.Minute/perMin)
+		// 会把 perMin=7 折成 8 秒一档，实际速率偏高 7%）。
+		rps := rate.Limit(float64(perMin) / 60.0)
+
+		wait, ok, overCap := keyed.AllowWithRateWithRetryAfter(key, token, func() ratelimit.Limiter {
+			return ratelimit.NewTokenBucket(rps, burst)
+		})
+		if ok {
+			if cfg.Headers {
+				// 动态路径下 keyed 里登记的桶就是本次动态建的 TokenBucket，
+				// Tokens() 可读（peekRemainingTokens 走 keyed.Get 取同一只桶）。
+				if remaining, has := peekRemainingTokens(keyed, key); has {
+					c.Response.Header.Set(headerRateLimitRemaining, strconv.Itoa(remaining))
+				}
+			}
+			c.Next(ctx)
+			return
+		}
+
+		if overCap {
+			// 容量护栏拒绝未登记 key（限流表满）——与「配额耗尽」是两种拒绝，
+			// 但对外响应面一致（429）；日志留线索，否则运维只能从「429 突然
+			// 暴涨且 key 全是生面孔」反推是表满而非配额打满。
+			// 只记 key 与建议等待：不记 path（路径可能含 token，仓内另有脱敏
+			// 约定，见 accesslog 的 RedactPath）。
+			rateLimitLog.CtxWarn(ctx, "ratelimit over capacity guard rejected new key",
+				"key", key,
+				"retry_after", wait.String())
+		}
+		if cfg.Headers {
+			setRateLimitRejectHeaders(c, wait)
+		}
+		if cfg.OnReject != nil {
+			cfg.OnReject(c, wait)
+			c.Abort()
+			return
+		}
+		ErrorResp(c, 429, "too many requests")
+	}
+}
+
+// normalizeRateQuota 校验并归一动态配额解析结果（perMin 每分钟请求数、burst
+// 突发容量）。
+//
+// 归一：burst == 0 ⇒ burst = perMin（允许一整分钟的配额一次性突发）。
+//
+// 非法值（perMin <= 0、burst < 0、超过 int32 位宽）直接 panic——**首次解析
+// 即炸**（fail-fast）：配置错误当场暴露，不静默退化成「永久全拒」（那会让
+// 线上流量被无声拦死，且故障现场离配置源最远）。panic 文案沿用构造期
+// "mw.RateLimitMiddleware:" 前缀风格。
+func normalizeRateQuota(perMin, burst int) (int, int) {
+	if perMin <= 0 {
+		panic(fmt.Sprintf("mw.RateLimitMiddleware: rate func returned invalid perMin=%d (must be > 0) — 每分钟配额非正会静默退化成永久全拒", perMin))
+	}
+	if burst < 0 {
+		panic(fmt.Sprintf("mw.RateLimitMiddleware: rate func returned invalid burst=%d (must be >= 0)", burst))
+	}
+	if burst == 0 {
+		burst = perMin
+	}
+	if perMin > math.MaxInt32 || burst > math.MaxInt32 {
+		panic(fmt.Sprintf("mw.RateLimitMiddleware: rate func returned quota out of range perMin=%d burst=%d (must be <= %d)", perMin, burst, math.MaxInt32))
+	}
+	return perMin, burst
+}
+
+// rateQuotaToken 是 (perMin, burst) 组合的**指纹**，不是真实速率——它只喂给
+// concurrency 的速率元数据位（AllowWithRateWithRetryAfter 的 rate 参数），
+// 用于「同档位判定」：指纹相同 ⇒ 复用旧桶（保留余量），指纹不同 ⇒ 换桶
+// （不保留旧桶余量）。
+//
+// 同组合恒等、不同组合必不等：perMin 与 burst 均已归一到 [1, MaxInt32]，
+// 高 32 位放 perMin、低 32 位放 burst ⇒ 组合唯一编码，且位移不溢出 int64。
+func rateQuotaToken(perMin, burst int) int64 {
+	return int64(perMin)<<32 | int64(burst)
 }
 
 // peekRemainingTokens 读 key 对应桶的剩余令牌数（向下取整，下限 0——桶内有
@@ -322,6 +497,31 @@ func setRateLimitRejectHeaders(c *app.RequestContext, retryAfter time.Duration) 
 	}
 	c.Response.Header.Set(headerRetryAfter, strconv.Itoa(seconds))
 	c.Response.Header.Set(headerRateLimitReset, strconv.FormatInt(time.Now().Add(retryAfter).Unix(), 10))
+}
+
+// RateLimitReject 写限流拒绝响应（429 + Retry-After + X-RateLimit-Reset）并
+// 终止链路——**绕过限流中间件**的消费方的兜底单点（#396）。
+//
+// 为什么需要它：绕开中间件自行限流的消费方（自建令牌桶、网关层限流、
+// 业务内嵌限流）此前只能本地化一份 429 响应体——与中间件的响应体格式、
+// Retry-After 口径各写一份，两套口径迟早漂移（#347 同款漂移已在
+// SetRateLimitRejectHeaders 上演过一轮）。
+//
+// 与 SetRateLimitRejectHeaders（#347）的区别：后者**只写响应头**，不写响应体、
+// 不 Abort（供「自己写响应体、只需补限流头」的场景）；本函数写完整拒绝响应
+// （响应体 + 两个响应头 + Abort），是完整的拒绝出口。
+//
+// ⚠️ 不改变既有固定配额路径的响应面：中间件自身的拒绝响应仍受
+// WithRateLimitHeaders 开关控制（既有路径的拒绝头在 Headers 关闭时不输出），
+// 本函数是给外部消费方用的独立单点。
+//
+// 用法:
+//
+//	mw.RateLimitReject(c, 2*time.Second)
+func RateLimitReject(c *app.RequestContext, retryAfter time.Duration) {
+	// 先写头再写响应体：与中间件内部拒绝路径的顺序一致（头先落，响应体后写）。
+	setRateLimitRejectHeaders(c, retryAfter)
+	ErrorResp(c, 429, "too many requests")
 }
 
 // defaultIPKey 用直连地址（去端口）而非 ClientIP：hertz 默认信任任意网段的
