@@ -21,7 +21,7 @@ require (
 	github.com/hertz-contrib/sessions v1.0.3
 	github.com/larksuite/oapi-sdk-go/v3 v3.14.0
 	github.com/oekit/authx v0.17.1
-	github.com/oekit/concurrency v0.43.2
+	github.com/oekit/concurrency v0.44.0
 	github.com/oekit/core/transport/hertzbridge v0.1.1
 	github.com/oekit/logx v0.15.0
 	github.com/oekit/metrics v0.4.3
