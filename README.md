@@ -8,7 +8,7 @@
 ## 安装
 
 ```bash
-go get github.com/oekit/middleware@v0.28.0
+go get github.com/oekit/middleware@v0.29.0
 ```
 
 ## 这个仓库做什么
