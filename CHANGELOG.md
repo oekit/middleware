@@ -1,5 +1,11 @@
 
 
+## [v0.29.0] — 2026-12-07
+
+- feat(ratelimit): 按 key 动态配额入口 WithRateLimitRateFunc——每请求解析 (perMin, burst)，配额变更即时生效（换桶语义），走 concurrency AllowWithRateWithRetryAfter 组合入口（速率热更+容量护栏判定一次锁内完成，overCap 显式化）；导出 RateLimitReject 拒绝响应写回单点（429 + Retry-After + X-RateLimit-Reset）；并发地板 v0.44.0（middleware#396）
+
+关联问题单：middleware#396。
+
 ## [v0.28.0] — 2026-12-05
 
 - fix: R6 深度审计修复——F1 角色头同名多值 fail-closed（堵客户端注入 admin 提权，与 UID/Username 同口径）；F6 单值空角色头视同无角色；F4 verifier BizError(HTTPCode=0) 经 StatusMapper 推导（401 不再误判 500）；F5 默认栈顺序契约（AccessLog 覆盖尾随 429/503/401）+ doc outer→inner 表；F9 自定义 Recovery ErrorHandler panic 隔离；F10 SetStatusMapper(nil) fail-fast + 非法 HTTPCode 归一 500；F12 StackConfig 统一归一豁免面（/healthz 不再被包壳）；F15 新增 WithAuditLogRedactPathPrefixes 审计路径脱敏；F16 401 统一携带 WWW-Authenticate: Bearer。
