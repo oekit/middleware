@@ -1,0 +1,79 @@
+# middleware API 生命周期清单
+#
+# 双面设计（口径与 pkg / logx / core / bootstrap / metrics 的 api-lifecycle.yaml
+# 同源，但独立成册）：本文件既是「声明面」（每个生产包的稳定性分级 + 定级理由，
+# 供消费方与 AI 对齐），也是「可执行面」（由 matrix-tools 的门禁脚本逐条校验，
+# 违反即红）。
+#
+#   1. 清单里登记的每个包，其**包注释标记**必须与本清单的 level 一致——
+#      「文档里写了但代码里没改」的漂移在门禁处变红；
+#   2. 清单必须覆盖**全部生产包**（新增包不登记 = 门禁报「未登记」）；
+#   3. Deprecated 条目必须给 replacement（完整符号路径）且该符号必须真实存在。
+#
+# 为什么清单住本仓、门禁住 matrix-tools：判定逻辑放治理仓，本仓只留声明面
+# （清单 + 包注释标记 + docs/api-compat.md），消费方依赖图不受影响。这是
+# oekit/oekit 的 BOM 门禁同一套范式：「判据脚本住在治理仓，本仓只有产物」。
+#
+# 分级判定规则（什么算 breaking，全文见 docs/api-compat.md）：
+#
+#   breaking = 改已有导出符号的签名 / 改可观测语义 / 改默认值 / 删导出符号。
+#   - Experimental：可随时改、删、拆，不承诺任何兼容；升级风险自负。
+#   - Stable：**同一 minor 线内**只允许 additive（新增导出符号、新增方法且给
+#     零值默认实现、新增错误值）；跨 minor 需要破坏性变更时，先走降级流程
+#     （降为 Experimental + 公告）再改——**降级是承诺的兑现方式**，不是违约。
+#   - Deprecated：本身仍按 Stable 兼容，但必须给替代符号与迁移路径；
+#     删除只发生在 minor 版本边界，且 CHANGELOG 必须带 BREAKING 段。
+#
+# 字段口径：
+#   - pkg：包路径（相对仓根；根包写作 "."；嵌套包用 / 分隔）。
+#   - level：三档级别之一，必须与该包 package doc 的「// 生命周期: <级别>」标记一致。
+#   - since：**当前级别**的承诺自哪一版起生效。默认取「包首次发布的顶层 tag」
+#     （git log --diff-filter=A -- <dir> + git tag --contains <sha>）；若历史
+#     breaking 明确，从最后 breaking 的**下一发布版**起算（bootstrap 先例），
+#     不把未承诺期追溯为 Stable。
+#   - reason：定级理由，每条必填——定级是一份承诺，没有理由的承诺无从复核。
+#
+# 纪律：
+#   - 新增生产包 ⇒ 本清单同步登记 + 包注释打标记；
+#   - **定级不靠拍脑袋**：逐包核「实测下游消费方 + 历史 breaking 次数」两把尺，
+#     消费方为零且无承诺的包一律 Experimental——「已上架待取货」的件先标明不
+#     承诺兼容，有下游接手时再转 Stable。
+#
+# 本仓无嵌套模块（仅根 go.mod），生产包共 4 个：. / chainmw / contrib / hmw。
+#
+# 「实测消费方」的口径（可复算）：
+#   候选集 = /Users/zhangyi/XiaomiMiMoProjects/oekit 下除 middleware 自身外的
+#   全部 git 仓；逐仓扫 HEAD 源码里 "github.com/oekit/middleware" 及其子包的
+#   Go import（BOM 元数据字符串与 godoc 示例不算 import）；计数单位是
+#   「消费方仓数」+「import 文件数」（生产文件与 _test.go 测试文件分列）。
+#   伞仓 oekit 的 matrix.go 只有 BOM 元数据（Path: "github.com/oekit/middleware"），
+#   不是 import，不计入。
+
+version: 1
+
+packages:
+  # ── Stable（2 个）：有真实下游 + 判据面已定型 ──
+  - pkg: .
+    level: Stable
+    since: v0.29.0
+    reason: Hertz 标准中间件栈根包（DefaultMiddleware/MinimalMiddleware/Response/Recovery/AccessLog/RateLimit/BearerTokenAuth/SmartAuth/SmartRBAC/AuditLog/I18n/Fail 等装配与导出面，包名 mw）。按本清单口径实测消费方 1 个仓 6 个 import 文件（生产 4 + 测试 2，均 oekit/hertz：chainmw/chainmw.go、crudh/handler.go、versionh/handler.go、governance/hertz.go + chainmw/chainmw_test.go、crudh/options_test.go）。破坏史：v0.13.9 BREAKING AccessLog ClientIP 默认口径 fail-closed（#83）、v0.13.13 BREAKING 认证缺配置改构造期 panic（#97）、v0.18.0 BREAKING 删 legacy X-Zeus-No-Wrap 兼容读取（#179）、v0.22.0 行为变更 Fail 的 ErrNoInstances body code 503→50300（#291）；v0.23.0–v0.27.2 全为修复或 additive（v0.25.0 authx 适配、v0.26.0 SetRateLimitRejectHeaders、v0.27.0 BearerTokenAuth 三面增强），v0.28.0 R6 安全审计修复又改了角色头多值 fail-closed、默认栈顺序契约、401 语义与 WWW-Authenticate 等可观测语义——按本清单定义属 breaking 面；v0.29.0 仅新增 WithRateLimitRateFunc / RateLimitReject（additive）。故稳定承诺自 v0.29.0（最后行为变更 v0.28.0 的下一发布版）起算，判据面自此冻结。
+  - pkg: hmw
+    level: Stable
+    since: v0.21.0
+    reason: trace_id 的 Hertz 中间件（Middleware/MiddlewareWith/FromRequestContext + WithTraceIDSource/WithIDLength），保持 otel-free（trace API 面归 tracing/traceid）。按本清单口径实测消费方 1 个仓 1 个 import 文件（生产 1 + 测试 0；oekit/hertz/versionh/handler.go 同时消费根包与 hmw）。接口面已定型：v0.20.1 trace_id 生成收敛 traceid.NewID 单一真相源，生成格式由 8hex-3hex 改为 12 位纯 hex（可观测语义变更，按第 9 字符写断言的下游需跟进）；此后 v0.21.0–v0.29.0 无破坏，v0.27.1 仅新增 MiddlewareWith 选项面（零参 Middleware 保留为逐字不变的委托，additive）。稳定承诺自 v0.21.0（最后语义变更 v0.20.1 的下一发布版）起算。
+
+  # ── Experimental（2 个）：零外部直接消费 / 桥接面随上游演进 ──
+  - pkg: chainmw
+    level: Experimental
+    since: v0.7.0
+    reason: transport 感知的框架无关中间件内核（Recovery/AccessLog/MetadataPropagate/RedactPath，基于 core/chain + core/transport），根包 mw 的 Recovery/AccessLog 是其薄壳、kitex 经桥接复用同一实现。按本清单口径实测外部直接消费方 0 个仓 0 个 import 文件（oekit 工作区内无链外 import；仓内根包自用不计入消费方）。零外部直接消费面，且接口面仍随宿主桥接演进（v0.12.0 新增 AccessRecord.Panic、v0.24.0 Recovery 返回错误路径改 errors.As、v0.26.1 SkipPaths 预检收编 pathx.ValidateGlob），故按「零消费/演进中」定级 Experimental、升级风险自负。包首次随 v0.7.0 发布（chainmw 首提交 41bd1f5 的最早包含 tag 为 v0.7.0），since 记 v0.7.0；首个真实外部消费方接手后再评估转 Stable。
+  - pkg: contrib
+    level: Experimental
+    since: v0.25.0
+    reason: hertz-contrib 社区库桥接层（Cache/JWTAuth/Sessions/Swagger/CSRF/pprof/Gzip/ETag/BasicAuth/ReverseProxy/Sentinel/Lark 等可选接入，上游语义为准、ekit 只加安全默认值）。按本清单口径实测 oekit 工作区直接消费方 0 个仓 0 个 import 文件——它是可选接入层，根包不传递引入；且历史有明确 breaking：v0.15.0 BREAKING JWTAuth 验签密钥改实例私有、热轮换改为构造新实例重注册（#139），v0.24.0 refactor(contrib)! 删除死 API 面 GlobalCache 与 RegisterPprof（#329，0 生产调用方）。最后 breaking v0.24.0 的下一发布版为 v0.25.0，since 记 v0.25.0；桥接面仍随上游 hertz-contrib 演进而调整，定级 Experimental、升级风险自负。
+
+# 本波无 Deprecated 包，也无已标 // Deprecated: 的导出符号——symbols 段留空。
+# symbol 级退役登记口径（与 packages 段分工）：源码有 // Deprecated: 标记就必须
+# 在此注册 since/remove/reason/replacement 四件套；remove 为承诺删除的最晚版本，
+# 最新顶层 tag ≥ remove 而符号仍在 ⇒ 门禁判红。
+symbols:

@@ -27,4 +27,6 @@
 //   - hertz-contrib/autotls    → AutoTlsNewTlsConfig / AutoTlsRunWithShutdown 等
 //   - hertz-contrib/opensergo  → SentinelServerMiddleware / SentinelClientMiddleware
 //   - hertz-contrib/lark-hertz → LarkCardAction / LarkEvent
+//
+// 生命周期: Experimental
 package contrib
