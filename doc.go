@@ -234,4 +234,6 @@
 // ResponseMiddleware 会自动拦截 handler 返回的裸 JSON（不含 code 字段），
 // 包装成上述格式。如果 handler 已通过 SuccessResp/ErrorResp 写入了带 code 的响应，
 // 中间件不会重复包装。
+//
+// 生命周期: Stable
 package mw

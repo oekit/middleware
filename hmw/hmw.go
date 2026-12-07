@@ -6,6 +6,8 @@
 //
 // 框架无关的核心定义（Key、HeaderKey、ContextWith）来自
 // github.com/oekit/tracing/traceid，本包通过 import 复用。
+//
+// 生命周期: Stable
 package hmw
 
 import (

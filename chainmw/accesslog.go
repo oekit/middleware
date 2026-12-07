@@ -13,6 +13,8 @@
 //	    chainmw.AccessLog(),
 //	    chainmw.MetadataPropagate("x-tenant-id"),
 //	)
+//
+// 生命周期: Experimental
 package chainmw
 
 import (
