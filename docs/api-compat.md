@@ -1,5 +1,9 @@
 # API 兼容策略与生命周期分级
 
+> 口径单源见 oekit/matrix-tools/docs/api-lifecycle-guide.md
+> （三档分级、breaking 定义、since 复算公式、嵌套模块边界与 symbols remove 纪律）；
+> 本文件是其在本仓的实例化，字段语义以单源口径书为准。
+
 > 写给两拨人：**消费方开发者**——升级 middleware 前想知道「哪个包敢随便升、哪个
 > 要读 CHANGELOG」；**改本仓的 AI 代理与维护者**——改代码前先知道「这个级别允许
 > 我改什么」。
