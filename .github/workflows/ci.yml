@@ -80,7 +80,9 @@ jobs:
           set -euo pipefail
           for mod in .; do
             echo "::notice::检查模块：$mod"
-            python3 "$GATE_DIR/scripts/api_lifecycle_gate.py" --repo "$mod"
+            # --check-compat-doc：api-lifecycle.yaml ↔ docs/api-compat.md 的
+            # level/since 一致性同判（本地新判据全模块实测通过后再接入）。
+            python3 "$GATE_DIR/scripts/api_lifecycle_gate.py" --repo "$mod" --check-compat-doc
           done
       - name: 判据自测（门禁自己抓得住各类漂移）
         run: python3 "$GATE_DIR/scripts/api_lifecycle_gate_selftest.py"
