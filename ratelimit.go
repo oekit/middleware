@@ -34,6 +34,19 @@ type RateLimitOptions struct {
 	// 内部 KeyedLimiter 会以 TTL/2 为间隔自动清理过期 limiter。
 	LimiterTTL time.Duration
 
+	// MaxEntries 限流表容量护栏上限（#404）：0 = 不限（缺省，与既有行为一致）；
+	// n > 0 时表满后**未登记的 key** 被护栏拒绝（429），已登记 key 不受影响
+	// （换桶热更不被卡）。
+	//
+	// 为什么需要：自定义 KeyFunc（如从 header 取 API key）被刷时，限流表无上限
+	// 增长直到 TTL 清扫——清扫持全表独占写锁遍历，大表下周期性卡全部 key 的
+	// 快路径；且护栏拒绝与「配额耗尽」对外都是 429，无任何区分信号。
+	//
+	// ⚠️ 仅主构造器 RateLimitMiddleware 生效（本字段由该构造器透传给 keyed 的
+	// WithMaxEntries）；RateLimitMiddlewareWithLimiter 用的是调用方自建的
+	// keyed，容量护栏由调用方在自建时自行配置。
+	MaxEntries int
+
 	// SkipPaths 豁免限流的路径模式列表（支持 glob，与 WithAccessLogSkipPaths
 	// 同口径）。命中的请求整请求绕过限流：不占配额、不写限流响应头。
 	// 用于 /ping /healthz /ready /metrics 等探活/监控路径——没有豁免口时
@@ -121,6 +134,37 @@ func WithRateLimitKeyFunc(fn func(c *app.RequestContext) string) RateLimitOption
 func WithLimiterTTL(ttl time.Duration) RateLimitOption {
 	return func(o *RateLimitOptions) {
 		o.LimiterTTL = ttl
+	}
+}
+
+// WithRateLimitMaxEntries 设置限流表容量护栏上限（#404）。
+//
+// n = 0（缺省）= 不限：限流表随 key 数无上限增长，直到 LimiterTTL 清扫——
+// 自定义 KeyFunc（如从 header 取 API key）被刷时，表会一路涨到清扫窗口上限
+// （缺省 10 分钟），且清扫持全表独占写锁遍历，大表下周期性卡全部 key 的
+// 快路径。
+//
+// n > 0：表满后**未登记的 key** 被护栏拒绝（429），已登记 key 不受影响
+// （换桶热更不被卡——护栏只挡新 key）。护栏拒绝与「配额耗尽」对外都是 429，
+// 故中间件会额外记一条 Warn 日志（component=middleware-ratelimit，
+// "ratelimit over capacity guard rejected new key"）并带上 OverCapHits 计数，
+// 让运维能区分「表满」与「配额打满」。
+//
+// ⚠️ 仅主构造器 RateLimitMiddleware 生效（本选项的容量护栏由该构造器透传
+// 给 keyed 的 WithMaxEntries）；RateLimitMiddlewareWithLimiter 用的是调用方
+// 自建的 keyed，容量护栏请在自建时用 ratelimit.WithMaxEntries 配置。
+//
+// ⚠️ 构造期非法值（n < 0）直接 panic（fail-fast，与本仓构造期口径一致）。
+//
+// 用法:
+//
+//	mw.RateLimitMiddleware(
+//	    mw.WithRateLimit(100, 200),
+//	    mw.WithRateLimitMaxEntries(10000), // 防 key 刷表
+//	)
+func WithRateLimitMaxEntries(n int) RateLimitOption {
+	return func(o *RateLimitOptions) {
+		o.MaxEntries = n
 	}
 }
 
@@ -263,6 +307,10 @@ func newRateLimitOptions(opts ...RateLimitOption) *RateLimitOptions {
 	if err := pathx.ValidateGlob(cfg.SkipPaths...); err != nil {
 		panic(fmt.Sprintf("mw.RateLimitMiddleware: %v", err))
 	}
+	// 容量护栏上限的构造期 fail-fast（#404）：负值是误配，构造期炸响。
+	if cfg.MaxEntries < 0 {
+		panic(fmt.Sprintf("mw.RateLimitMiddleware: max entries must be >= 0, got %d", cfg.MaxEntries))
+	}
 	if cfg.KeyFunc == nil {
 		cfg.KeyFunc = defaultIPKey
 	}
@@ -292,6 +340,8 @@ func newRateLimitOptions(opts ...RateLimitOption) *RateLimitOptions {
 //   - WithRateLimitHeaders — 限流响应头（X-RateLimit-Remaining / Retry-After /
 //     X-RateLimit-Reset，数字读自 TokenBucket 的剩余配额出口）
 //   - WithRateLimitOnReject — 拒绝时的自定义响应钩子（统一错误体）
+//   - WithRateLimitMaxEntries — 限流表容量护栏（#404，防自定义 KeyFunc 被刷
+//     导致表无限涨；表满 ⇒ 未登记 key 被拒（429）+ over capacity 告警）
 //
 // 使用方式：
 //
@@ -308,7 +358,10 @@ func RateLimitMiddleware(opts ...RateLimitOption) app.HandlerFunc {
 		panic("mw.RateLimitMiddleware: rate/burst not configured, call WithRateLimit(rate, burst) first")
 	}
 
-	keyed := ratelimit.NewKeyedLimiter(func() ratelimit.Limiter {
+	// 容量护栏（#404）：maxEntries 透传给 keyed 的 WithMaxEntries（0 = 不限，
+	// 与既有行为一致）。NewKeyedLimiterOf + WithIdleTTL 与旧的
+	// NewKeyedLimiter(factory, ttl) 完全等价，只多挂一个护栏选项。
+	keyed := ratelimit.NewKeyedLimiterOf[string](func() ratelimit.Limiter {
 		// 动态模式下本工厂只作占位：真正生效的桶由
 		// AllowWithRateWithRetryAfter 的 newBucket 按本次解析出的配额建。
 		// 但占位工厂仍可能被库内路径调用（Get 遇未登记 key 会用 factory 建桶
@@ -318,7 +371,10 @@ func RateLimitMiddleware(opts ...RateLimitOption) app.HandlerFunc {
 			return ratelimit.NewTokenBucket(cfg.Rate, cfg.Burst)
 		}
 		return ratelimit.NewTokenBucket(0, 1)
-	}, cfg.LimiterTTL)
+	},
+		ratelimit.WithIdleTTL[string](cfg.LimiterTTL),
+		ratelimit.WithMaxEntries[string](cfg.MaxEntries),
+	)
 
 	return newRateLimitHandler(keyed, cfg)
 }
@@ -381,7 +437,21 @@ func newRateLimitHandler(keyed *ratelimit.KeyedLimiter, cfg *RateLimitOptions) a
 		}
 
 		key := cfg.KeyFunc(c)
+		// 容量护栏观测（#404）：AllowWithRetryAfter 不区分「配额耗尽」与「表满
+		// 拒绝未登记 key」——两者都回 (wait, false)。用库内 OverCapHits 计数在
+		// 调用前后做差来还原护栏拒绝：护栏拒绝必然递增该计数 ⇒ 差值 > 0 即说明
+		// 本次调用触发了护栏（此前该路径零信号，运维无法区分表满与配额打满）。
+		//
+		// ⚠️ 竞态说明：计数是全表共享的，并发下差值可能来自另一个 key 的护栏
+		// 拒绝 ⇒ 日志里的 key 归因在并发场景下不精确（只作诊断线索，不作判据）。
+		overCapBefore := keyed.OverCapHits()
 		wait, ok := keyed.AllowWithRetryAfter(key)
+		if !ok && keyed.OverCapHits() > overCapBefore {
+			rateLimitLog.CtxWarn(ctx, "ratelimit over capacity guard rejected new key",
+				"key", key,
+				"over_cap_hits", keyed.OverCapHits(),
+				"retry_after", wait.String())
+		}
 		if ok {
 			if cfg.Headers {
 				if remaining, has := peekRemainingTokens(keyed, key); has {
@@ -467,6 +537,7 @@ func newDynamicRateLimitHandler(keyed *ratelimit.KeyedLimiter, cfg *RateLimitOpt
 			// 约定，见 accesslog 的 RedactPath）。
 			rateLimitLog.CtxWarn(ctx, "ratelimit over capacity guard rejected new key",
 				"key", key,
+				"over_cap_hits", keyed.OverCapHits(),
 				"retry_after", wait.String())
 		}
 		if cfg.Headers {

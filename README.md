@@ -123,6 +123,20 @@ h.Use(mw.RateLimitMiddleware(
 （component=middleware-ratelimit，字段 key/changes/per_min/burst）——抖动是这类
 配置错误的唯一信号。
 
+容量护栏（防 key 刷表）：自定义 KeyFunc（从 header 取 API key 等）被刷时，限流
+表会一路涨到清扫窗口上限（缺省 10 分钟），而清扫持全表独占写锁遍历——大表下
+周期性卡全部 key 的快路径。`WithRateLimitMaxEntries(n)` 给表设上限：表满后
+**未登记的 key** 被护栏拒绝（429），已登记 key 不受影响（换桶热更不被卡）；
+护栏拒绝额外记一条 Warn 日志（"ratelimit over capacity guard rejected new key"，
+带 over_cap_hits 计数），可与「配额打满」区分。
+
+```go
+h.Use(mw.RateLimitMiddleware(
+    mw.WithRateLimit(100, 200),
+    mw.WithRateLimitMaxEntries(10000), // 防 key 刷表
+))
+```
+
 ### 适用边界：响应体自管的服务
 
 `DefaultMiddleware` 面向「响应契约统一、由中间件包装」的服务——handler 用 `SuccessResp`/`ErrorResp`
