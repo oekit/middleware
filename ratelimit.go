@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/cloudwego/hertz/pkg/app"
@@ -33,6 +34,25 @@ type RateLimitOptions struct {
 	// LimiterTTL limiter 空闲过期时间，默认 10 分钟。
 	// 内部 KeyedLimiter 会以 TTL/2 为间隔自动清理过期 limiter。
 	LimiterTTL time.Duration
+
+	// MaxEntries 限流表容量护栏上限（#404）：0 = 不限（缺省，与既有行为一致）；
+	// n > 0 时表满后**未登记的 key** 被护栏拒绝（429），已登记 key 不受影响
+	// （换桶热更不被卡）。
+	//
+	// 为什么需要：自定义 KeyFunc（如从 header 取 API key）被刷时，限流表无上限
+	// 增长直到 TTL 清扫——清扫持全表独占写锁遍历，大表下周期性卡全部 key 的
+	// 快路径；且护栏拒绝与「配额耗尽」对外都是 429，无任何区分信号。
+	//
+	// ⚠️ 仅主构造器 RateLimitMiddleware 生效（本字段由该构造器透传给 keyed 的
+	// WithMaxEntries）；RateLimitMiddlewareWithLimiter 用的是调用方自建的
+	// keyed，容量护栏由调用方在自建时自行配置。
+	MaxEntries int
+
+	// InvalidRateAction 决定 RateFunc 返回非法配额时的处置动作（#405）。
+	// 缺省 RateLimitInvalidRatePanic（当场 panic，fail-fast，行为与本选项
+	// 引入前逐字一致）；opt-in RateLimitInvalidRateReject 改为拒绝该请求
+	// （503）+ 一条限频的作用域错误日志，不 panic。
+	InvalidRateAction RateLimitInvalidRateAction
 
 	// SkipPaths 豁免限流的路径模式列表（支持 glob，与 WithAccessLogSkipPaths
 	// 同口径）。命中的请求整请求绕过限流：不占配额、不写限流响应头。
@@ -79,8 +99,23 @@ type RateLimitOptions struct {
 	// 判定在同一次锁内完成，容量护栏拒绝显式化为 overCap——消费方不必再靠
 	// CurrentRate 反解「同速率已登记 vs 表满拒绝」的二义。
 	//
-	// ⚠️ perMin <= 0 或 burst < 0 视为配置错误，**首次解析即 panic**（fail-fast，
-	// 不静默退化成「永久全拒」——那会让线上流量被无声拦死）。
+	// ⚠️ **稳定性不变量**（#403）：对同一个限流 key，本函数解析出的配额必须
+	// 稳定——要么配额档位本身就是 key 的组成部分（key 随档位变化），要么一个
+	// key 稳定映射到唯一档位。
+	//
+	// 违反该不变量的形态是**错误用法**：默认 KeyFunc 按 RemoteAddr 去端口分桶
+	// （见 defaultIPKey），同一 NAT 出口 IP 下的不同套餐用户共用一个 key ⇒
+	// 每个请求都重新装一只**满桶**（换桶不保留余量）⇒ 限流被静默缴械：既不
+	// 429，也不触发 OverCapHits/Evictions 任何信号——失效方向是**放松**，比
+	// 拒绝更难发现。正确形态见 WithRateLimitRateFunc 的示例。
+	//
+	// ⚠️ **坏值后果**（#405）：本函数逐请求调用，解析失败（配置行缺失、配置键
+	// 瞬时被删）时若把非法值（perMin <= 0 / burst < 0）透传出来，中间件会在
+	// **该请求内 panic**——未挂 Recovery 的栈里 panic 直接冲垮连接（客户端
+	// connection reset，无 500、无服务端日志）；挂了 Recovery 则是对该用户的
+	// 持续 500 风暴。**本函数必须自行兜底坏值**（回退到保守配额，或自行拒绝
+	// 该请求），不要把非法值透传给中间件。需要「中间件代为拒绝」的可选处置见
+	// WithRateLimitInvalidRateAction（opt-in，缺省保持既有 panic 语义）。
 	RateFunc func(c *app.RequestContext) (perMin int, burst int)
 }
 
@@ -106,6 +141,81 @@ func WithRateLimitKeyFunc(fn func(c *app.RequestContext) string) RateLimitOption
 func WithLimiterTTL(ttl time.Duration) RateLimitOption {
 	return func(o *RateLimitOptions) {
 		o.LimiterTTL = ttl
+	}
+}
+
+// WithRateLimitMaxEntries 设置限流表容量护栏上限（#404）。
+//
+// n = 0（缺省）= 不限：限流表随 key 数无上限增长，直到 LimiterTTL 清扫——
+// 自定义 KeyFunc（如从 header 取 API key）被刷时，表会一路涨到清扫窗口上限
+// （缺省 10 分钟），且清扫持全表独占写锁遍历，大表下周期性卡全部 key 的
+// 快路径。
+//
+// n > 0：表满后**未登记的 key** 被护栏拒绝（429），已登记 key 不受影响
+// （换桶热更不被卡——护栏只挡新 key）。护栏拒绝与「配额耗尽」对外都是 429，
+// 故中间件会额外记一条 Warn 日志（component=middleware-ratelimit，
+// "ratelimit over capacity guard rejected new key"）并带上 OverCapHits 计数，
+// 让运维能区分「表满」与「配额打满」。
+//
+// ⚠️ 仅主构造器 RateLimitMiddleware 生效（本选项的容量护栏由该构造器透传
+// 给 keyed 的 WithMaxEntries）；RateLimitMiddlewareWithLimiter 用的是调用方
+// 自建的 keyed，容量护栏请在自建时用 ratelimit.WithMaxEntries 配置。
+//
+// ⚠️ 构造期非法值（n < 0）直接 panic（fail-fast，与本仓构造期口径一致）。
+//
+// 用法:
+//
+//	mw.RateLimitMiddleware(
+//	    mw.WithRateLimit(100, 200),
+//	    mw.WithRateLimitMaxEntries(10000), // 防 key 刷表
+//	)
+func WithRateLimitMaxEntries(n int) RateLimitOption {
+	return func(o *RateLimitOptions) {
+		o.MaxEntries = n
+	}
+}
+
+// RateLimitInvalidRateAction 决定 RateFunc 返回非法配额时的处置动作（#405）。
+type RateLimitInvalidRateAction int
+
+const (
+	// RateLimitInvalidRatePanic 缺省动作：非法配额当场 panic（fail-fast）——
+	// 配置错误当场暴露，不静默退化成「永久全拒」（那会让线上流量被无声拦死）。
+	// ⚠️ 该动作对**逐请求坏数据**是最坏形态：RateFunc 逐请求调用，配置行
+	// 缺失/瞬时被删会让每个请求都 panic——未挂 Recovery 的栈里 panic 直接冲垮
+	// 连接（客户端 connection reset，无 500、无服务端日志）。
+	RateLimitInvalidRatePanic RateLimitInvalidRateAction = iota
+
+	// RateLimitInvalidRateReject opt-in 动作：非法配额不 panic，改为拒绝该
+	// 请求（503）+ 一条**限频**的作用域错误日志（同一中间件实例只记首次，
+	// 不刷屏）。适合「配置源偶发缺行」形态：坏数据降级为拒绝，而不是把
+	// 每个请求都变成一次断连。
+	RateLimitInvalidRateReject
+)
+
+// WithRateLimitInvalidRateAction 设置 RateFunc 返回非法配额时的处置动作
+// （#405）。
+//
+// 缺省 RateLimitInvalidRatePanic：行为与本选项引入前**逐字一致**（当场
+// panic，fail-fast）。opt-in RateLimitInvalidRateReject：改为拒绝该请求
+// （503，写统一错误体并 Abort）+ 一条限频的作用域错误日志，不 panic。
+//
+// ⚠️ 选 reject 的前提：调用方仍应自行保证 RateFunc 对坏值有兜底——reject
+// 只是把「逐请求断连」降级为「逐请求 503」，配置源持续坏值时流量照样被
+// 拒。
+//
+// ⚠️ 构造期非法值（未知动作值）直接 panic（fail-fast，与本仓构造期口径
+// 一致）。
+//
+// 用法:
+//
+//	mw.RateLimitMiddleware(
+//	    mw.WithRateLimitRateFunc(loadQuota),
+//	    mw.WithRateLimitInvalidRateAction(mw.RateLimitInvalidRateReject),
+//	)
+func WithRateLimitInvalidRateAction(action RateLimitInvalidRateAction) RateLimitOption {
+	return func(o *RateLimitOptions) {
+		o.InvalidRateAction = action
 	}
 }
 
@@ -182,20 +292,50 @@ func WithRateLimitOnReject(fn func(c *app.RequestContext, retryAfter time.Durati
 // （0 ⇒ 取 perMin，即允许一整分钟的配额一次性突发）。每次请求解析一次，
 // 配额随请求变化即时生效（换桶语义：配额变了即换桶、不保留旧桶余量）。
 //
-// 典型用法：按用户档位/套餐等级给不同客户不同的每分钟配额——
+// # 稳定性不变量（#403）——必读
+//
+// 对同一个限流 key，fn 解析出的配额必须**稳定**：要么**配额档位进 key**（key
+// 随档位变化），要么**一个 key 稳定映射到唯一档位**。
+//
+// 违反该不变量的形态是**错误用法**（旧的 canonical 示例恰是该形态，已在此点名）：
+// 只配 WithRateLimitRateFunc、不配 WithRateLimitKeyFunc ⇒ 沿用默认 IP 分桶
+// （按 RemoteAddr 去端口）。同一 NAT 出口 IP 下的两个不同套餐用户会互相覆盖
+// 配额档位 ⇒ 每个请求都重新装一只**满桶** ⇒ 限流被静默缴械：既不 429，也不
+// 触发 OverCapHits/Evictions 任何信号（失效方向是放松，比拒绝更难发现）。
+//
+// ✅ 正确形态：key 里带上配额档位（plan id）+ 客户端身份——
 //
 //	mw.RateLimitMiddleware(
+//	    mw.WithRateLimitKeyFunc(func(c *app.RequestContext) string {
+//	        return planID(c) + "|" + clientID(c) // 档位进 key ⇒ 每档位各自成桶
+//	    }),
 //	    mw.WithRateLimitRateFunc(func(c *app.RequestContext) (int, int) {
 //	        plan := loadPlan(c)
 //	        return plan.QuotaPerMin, plan.Burst
 //	    }),
 //	)
 //
+// ❌ 错误形态（= 旧 canonical 示例，照抄即踩）：只配 RateFunc、沿用默认 IP
+// 分桶——配额档位不在 key 里 ⇒ 同 key 的档位一变就换满桶——
+//
+//	mw.RateLimitMiddleware(
+//	    mw.WithRateLimitRateFunc(func(c *app.RequestContext) (int, int) {
+//	        plan := loadPlan(c) // 按用户套餐解析配额
+//	        return plan.QuotaPerMin, plan.Burst
+//	    }),
+//	    // ⚠️ 缺 WithRateLimitKeyFunc ⇒ 同一 NAT 出口 IP 的不同套餐用户共用一个
+//	    // key ⇒ 档位互相覆盖 ⇒ 限流静默失效（#403）。
+//	)
+//
 // ⚠️ 动态模式下**不需要** WithRateLimit（配额由本函数逐请求决定）；两者同时
 // 设置时以本函数为准。
 //
-// ⚠️ fn 返回 perMin <= 0 或 burst < 0 会在首次解析该请求时 panic（配置错误
-// 当场暴露，不静默退化成「永久全拒」）。
+// ⚠️ **坏值必须自行兜底**（#405）：fn 逐请求调用，解析失败时若透传非法值
+// （perMin <= 0 / burst < 0），中间件会在该请求内 panic——未挂 Recovery 的栈
+// 里 panic 直接冲垮连接（客户端 connection reset，无 500、无服务端日志），
+// 挂了 Recovery 则是持续 500 风暴。fn 必须对坏值自行兜底（回退保守配额或
+// 自行拒绝该请求）。需要「中间件代为拒绝」的可选处置见
+// WithRateLimitInvalidRateAction（opt-in，缺省保持既有 panic 语义不变）。
 func WithRateLimitRateFunc(fn func(c *app.RequestContext) (perMin int, burst int)) RateLimitOption {
 	return func(o *RateLimitOptions) {
 		o.RateFunc = fn
@@ -217,6 +357,16 @@ func newRateLimitOptions(opts ...RateLimitOption) *RateLimitOptions {
 	// glob 预检收编 pathx.ValidateGlob 单源（#201 判据，四处手抄收敛）
 	if err := pathx.ValidateGlob(cfg.SkipPaths...); err != nil {
 		panic(fmt.Sprintf("mw.RateLimitMiddleware: %v", err))
+	}
+	// 容量护栏上限的构造期 fail-fast（#404）：负值是误配，构造期炸响。
+	if cfg.MaxEntries < 0 {
+		panic(fmt.Sprintf("mw.RateLimitMiddleware: max entries must be >= 0, got %d", cfg.MaxEntries))
+	}
+	// 非法配额处置动作的构造期 fail-fast（#405）：未知动作值是误配。
+	switch cfg.InvalidRateAction {
+	case RateLimitInvalidRatePanic, RateLimitInvalidRateReject:
+	default:
+		panic(fmt.Sprintf("mw.RateLimitMiddleware: invalid rate action %d", cfg.InvalidRateAction))
 	}
 	if cfg.KeyFunc == nil {
 		cfg.KeyFunc = defaultIPKey
@@ -247,6 +397,8 @@ func newRateLimitOptions(opts ...RateLimitOption) *RateLimitOptions {
 //   - WithRateLimitHeaders — 限流响应头（X-RateLimit-Remaining / Retry-After /
 //     X-RateLimit-Reset，数字读自 TokenBucket 的剩余配额出口）
 //   - WithRateLimitOnReject — 拒绝时的自定义响应钩子（统一错误体）
+//   - WithRateLimitMaxEntries — 限流表容量护栏（#404，防自定义 KeyFunc 被刷
+//     导致表无限涨；表满 ⇒ 未登记 key 被拒（429）+ over capacity 告警）
 //
 // 使用方式：
 //
@@ -263,7 +415,10 @@ func RateLimitMiddleware(opts ...RateLimitOption) app.HandlerFunc {
 		panic("mw.RateLimitMiddleware: rate/burst not configured, call WithRateLimit(rate, burst) first")
 	}
 
-	keyed := ratelimit.NewKeyedLimiter(func() ratelimit.Limiter {
+	// 容量护栏（#404）：maxEntries 透传给 keyed 的 WithMaxEntries（0 = 不限，
+	// 与既有行为一致）。NewKeyedLimiterOf + WithIdleTTL 与旧的
+	// NewKeyedLimiter(factory, ttl) 完全等价，只多挂一个护栏选项。
+	keyed := ratelimit.NewKeyedLimiterOf[string](func() ratelimit.Limiter {
 		// 动态模式下本工厂只作占位：真正生效的桶由
 		// AllowWithRateWithRetryAfter 的 newBucket 按本次解析出的配额建。
 		// 但占位工厂仍可能被库内路径调用（Get 遇未登记 key 会用 factory 建桶
@@ -273,7 +428,10 @@ func RateLimitMiddleware(opts ...RateLimitOption) app.HandlerFunc {
 			return ratelimit.NewTokenBucket(cfg.Rate, cfg.Burst)
 		}
 		return ratelimit.NewTokenBucket(0, 1)
-	}, cfg.LimiterTTL)
+	},
+		ratelimit.WithIdleTTL[string](cfg.LimiterTTL),
+		ratelimit.WithMaxEntries[string](cfg.MaxEntries),
+	)
 
 	return newRateLimitHandler(keyed, cfg)
 }
@@ -336,7 +494,21 @@ func newRateLimitHandler(keyed *ratelimit.KeyedLimiter, cfg *RateLimitOptions) a
 		}
 
 		key := cfg.KeyFunc(c)
+		// 容量护栏观测（#404）：AllowWithRetryAfter 不区分「配额耗尽」与「表满
+		// 拒绝未登记 key」——两者都回 (wait, false)。用库内 OverCapHits 计数在
+		// 调用前后做差来还原护栏拒绝：护栏拒绝必然递增该计数 ⇒ 差值 > 0 即说明
+		// 本次调用触发了护栏（此前该路径零信号，运维无法区分表满与配额打满）。
+		//
+		// ⚠️ 竞态说明：计数是全表共享的，并发下差值可能来自另一个 key 的护栏
+		// 拒绝 ⇒ 日志里的 key 归因在并发场景下不精确（只作诊断线索，不作判据）。
+		overCapBefore := keyed.OverCapHits()
 		wait, ok := keyed.AllowWithRetryAfter(key)
+		if !ok && keyed.OverCapHits() > overCapBefore {
+			rateLimitLog.CtxWarn(ctx, "ratelimit over capacity guard rejected new key",
+				"key", key,
+				"over_cap_hits", keyed.OverCapHits(),
+				"retry_after", wait.String())
+		}
 		if ok {
 			if cfg.Headers {
 				if remaining, has := peekRemainingTokens(keyed, key); has {
@@ -370,6 +542,11 @@ func newRateLimitHandler(keyed *ratelimit.KeyedLimiter, cfg *RateLimitOptions) a
 // 换桶语义：速率元数据（token）不变 ⇒ 复用旧桶、保留余量；变了 ⇒ 换桶、
 // 不保留旧桶余量——与 concurrency 速率热更同款。
 func newDynamicRateLimitHandler(keyed *ratelimit.KeyedLimiter, cfg *RateLimitOptions) app.HandlerFunc {
+	// tierTracker is the per-instance tier thrash observer.
+	tierTracker := newRateTierTracker()
+	// invalidQuotaLogged 是非法配额错误日志的限频标志（#405）：同一实例只记
+	// 首次，避免坏值持续时刷屏。
+	var invalidQuotaLogged atomic.Bool
 	return func(ctx context.Context, c *app.RequestContext) {
 		// 白名单路径整请求绕过限流：不占配额、不写限流响应头（同固定配额路径）。
 		if len(cfg.SkipPaths) > 0 && pathx.MatchesPath(cfg.SkipPaths, string(c.Request.URI().Path())) {
@@ -378,9 +555,41 @@ func newDynamicRateLimitHandler(keyed *ratelimit.KeyedLimiter, cfg *RateLimitOpt
 		}
 
 		key := cfg.KeyFunc(c)
-		perMin, burst := normalizeRateQuota(cfg.RateFunc(c))
+		perMin, burst, reason := resolveRateQuota(cfg.RateFunc(c))
+		if reason != "" {
+			// 非法配额处置（#405）：缺省沿用 panic（fail-fast，配置错误当场暴露，
+			// 行为与本选项引入前逐字一致）；opt-in 的 reject 动作改为拒绝该请求
+			// + 一条限频的作用域错误日志，不 panic。
+			if cfg.InvalidRateAction != RateLimitInvalidRateReject {
+				panic("mw.RateLimitMiddleware: " + reason)
+			}
+			// 限频：同一中间件实例只记首次（不刷屏）——坏值可能持续出现，逐条
+			// 记日志会把观测面本身变成故障放大器。后续坏值请求照样被拒绝
+			// （响应面 503），可从访问日志/响应码观察。
+			if invalidQuotaLogged.CompareAndSwap(false, true) {
+				rateLimitLog.CtxError(ctx, "ratelimit invalid quota rejected request",
+					"key", key,
+					"reason", reason,
+					"per_min", perMin,
+					"burst", burst)
+			}
+			ErrorResp(c, 503, "rate limit quota unavailable")
+			return
+		}
 		// token 是 (perMin, burst) 的组合指纹（不是真实速率，见 rateQuotaToken）。
 		token := rateQuotaToken(perMin, burst)
+		// 换桶抖动观测（#403）：同一 key 的配额档位反复变化 = 抖动 = 「key 与
+		// 配额档位不对齐」这一配置错误的运行期唯一信号（既不 429，也不触发
+		// OverCapHits/Evictions 任何计数——失效方向是放松，最难发现）。
+		// 达到阈值时告警一次（不刷屏）：合法的一次档位热更（套餐升级）不会
+		// 触发；同一 key 连续两次变化即呈现来回换桶形态。
+		if changes, tracked := tierTracker.observe(key, token); tracked && changes == rateTierThrashThreshold {
+			rateLimitLog.CtxWarn(ctx, "ratelimit quota tier changed repeatedly for the same key (bucket thrash)",
+				"key", key,
+				"changes", changes,
+				"per_min", perMin,
+				"burst", burst)
+		}
 		// 每秒速率 = perMin/60（不按整数秒取整——rate.Every(time.Minute/perMin)
 		// 会把 perMin=7 折成 8 秒一档，实际速率偏高 7%）。
 		rps := rate.Limit(float64(perMin) / 60.0)
@@ -408,6 +617,7 @@ func newDynamicRateLimitHandler(keyed *ratelimit.KeyedLimiter, cfg *RateLimitOpt
 			// 约定，见 accesslog 的 RedactPath）。
 			rateLimitLog.CtxWarn(ctx, "ratelimit over capacity guard rejected new key",
 				"key", key,
+				"over_cap_hits", keyed.OverCapHits(),
 				"retry_after", wait.String())
 		}
 		if cfg.Headers {
@@ -422,29 +632,32 @@ func newDynamicRateLimitHandler(keyed *ratelimit.KeyedLimiter, cfg *RateLimitOpt
 	}
 }
 
-// normalizeRateQuota 校验并归一动态配额解析结果（perMin 每分钟请求数、burst
-// 突发容量）。
+// resolveRateQuota 校验并归一动态配额解析结果（perMin 每分钟请求数、burst
+// 突发容量），**不 panic**：非法值以 reason 文案返回（空串 = 合法）。
 //
 // 归一：burst == 0 ⇒ burst = perMin（允许一整分钟的配额一次性突发）。
 //
-// 非法值（perMin <= 0、burst < 0、超过 int32 位宽）直接 panic——**首次解析
-// 即炸**（fail-fast）：配置错误当场暴露，不静默退化成「永久全拒」（那会让
-// 线上流量被无声拦死，且故障现场离配置源最远）。panic 文案沿用构造期
-// "mw.RateLimitMiddleware:" 前缀风格。
-func normalizeRateQuota(perMin, burst int) (int, int) {
+// 非法值（perMin <= 0、burst < 0、超过 int32 位宽）返回 reason，由调用方按
+// RateLimitOptions.InvalidRateAction 处置（#405）：缺省 panic（fail-fast，
+// 行为与本选项引入前逐字一致），opt-in reject 改为拒绝该请求。reason 文案
+// 沿用构造期 "mw.RateLimitMiddleware:" 前缀风格（由调用方拼接）。
+//
+// 非法路径返回**原始** perMin/burst（不返回归一值）：拒绝路径的错误日志要
+// 记坏值本身（per_min=0 与 per_min=-1 是两种不同故障）。
+func resolveRateQuota(perMin, burst int) (int, int, string) {
 	if perMin <= 0 {
-		panic(fmt.Sprintf("mw.RateLimitMiddleware: rate func returned invalid perMin=%d (must be > 0) — 每分钟配额非正会静默退化成永久全拒", perMin))
+		return perMin, burst, fmt.Sprintf("rate func returned invalid perMin=%d (must be > 0) — 每分钟配额非正会静默退化成永久全拒", perMin)
 	}
 	if burst < 0 {
-		panic(fmt.Sprintf("mw.RateLimitMiddleware: rate func returned invalid burst=%d (must be >= 0)", burst))
+		return perMin, burst, fmt.Sprintf("rate func returned invalid burst=%d (must be >= 0)", burst)
 	}
 	if burst == 0 {
 		burst = perMin
 	}
 	if perMin > math.MaxInt32 || burst > math.MaxInt32 {
-		panic(fmt.Sprintf("mw.RateLimitMiddleware: rate func returned quota out of range perMin=%d burst=%d (must be <= %d)", perMin, burst, math.MaxInt32))
+		return perMin, burst, fmt.Sprintf("rate func returned quota out of range perMin=%d burst=%d (must be <= %d)", perMin, burst, math.MaxInt32)
 	}
-	return perMin, burst
+	return perMin, burst, ""
 }
 
 // rateQuotaToken 是 (perMin, burst) 组合的**指纹**，不是真实速率——它只喂给

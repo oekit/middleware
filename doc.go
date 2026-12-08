@@ -53,6 +53,38 @@
 //   - I18n              — Accept-Language 国际化（LangFromCtx / Translate）
 //   - Fail / ErrorResp / SuccessResp — handler 层统一错误处理与响应写入
 //
+// # 限流动态配额的稳定性不变量（#403）
+//
+// 动态配额（WithRateLimitRateFunc）逐请求解析配额，解析结果以 (perMin, burst)
+// 指纹喂给 concurrency 的 keyed limiter：**指纹变了即换桶**（新桶是满桶、不
+// 保留旧桶余量）。⇒ 对同一个限流 key，解析出的配额必须**稳定**：
+//
+//   - 要么配额档位本身是 key 的组成部分（key 随档位变化，如 "plan-id|client-id"）；
+//   - 要么一个 key 稳定映射到唯一档位。
+//
+// 违反该不变量的形态是**错误用法**：只配 WithRateLimitRateFunc、沿用默认 IP
+// 分桶（按 RemoteAddr 去端口）⇒ 同一 NAT 出口 IP 下的不同套餐用户共用一个
+// key ⇒ 每个请求都重新装一只满桶 ⇒ 限流被静默缴械：既不 429，也不触发
+// OverCapHits/Evictions 任何计数——失效方向是**放松**，比拒绝更难发现。
+//
+// ✅ 正确形态：用 WithRateLimitKeyFunc 把配额档位拼进 key；
+// ❌ 错误形态：只配 WithRateLimitRateFunc（旧的 canonical 示例，已在 godoc 点名）。
+//
+// 运行期信号：同一 key 的配额档位连续两次变化即触发 bucket thrash 告警
+// （component=middleware-ratelimit，字段 key/changes/per_min/burst）——抖动是
+// 这类配置错误的唯一信号（无 429、无 OverCapHits/Evictions 变化）。
+//
+// # 非法配额的处置（#405）
+//
+// RateFunc 逐请求调用 ⇒ 配置源偶发坏值（行缺失、键瞬时被删）会在**该请求
+// 内** panic：未挂 Recovery 的栈里 panic 直接冲垮连接（客户端 connection
+// reset、无 500、无服务端日志），挂了 Recovery 则是持续 500 风暴。
+// ⇒ RateFunc 必须自行兜底坏值，不要把非法值透传给中间件。
+//
+// opt-in 逃生口：WithRateLimitInvalidRateAction(mw.RateLimitInvalidRateReject)
+// 把坏值降级为「拒绝该请求（503）+ 一条限频的作用域错误日志」；缺省仍是
+// RateLimitInvalidRatePanic（当场 panic，fail-fast，行为逐字不变）。
+//
 // # 快速接入
 //
 // 在 main.go 中注册中间件（推荐用 DefaultMiddleware 一键注册，或手动按顺序）：

@@ -64,8 +64,12 @@ func WithRecoveryErrorHandler(fn func(c *app.RequestContext, r any, stack string
 //
 //	h.Use(mw.RecoveryMiddleware(mw.WithPanicReporter(&mySentry{...})))
 //
-// 官方依据:https://www.cloudwego.io/zh/docs/hertz/tutorials/third-party/middleware/sentry/
+// 官方依据：https://www.cloudwego.io/zh/docs/hertz/tutorials/third-party/middleware/sentry/
 // (ekit 不直接 import sentry-go,避免大依赖,业务自行实现 adapter)
+//
+// ⚠️ 上报经 chainmw 内核执行,受**时间预算**约束(#406,缺省 1s,见
+// chainmw.WithRecoveryReporterBudget):挂起的上报后端被放弃并记
+// reporter_timeout 日志——慢上报不得拖住请求路径(500 写不出)。
 func WithPanicReporter(r SentryReporter) RecoveryOption {
 	return func(o *RecoveryOptions) {
 		o.PanicReporter = r

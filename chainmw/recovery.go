@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime/debug"
+	"time"
 
 	"github.com/oekit/concurrency/async"
 	"github.com/oekit/core/chain"
@@ -19,6 +20,8 @@ var recoveryLog = logx.Delegating("chainmw-recovery")
 const (
 	panicLogMessage      = "[panic] recovered"
 	reporterPanicMessage = "[panic] panic reporter panicked; report dropped"
+	// reporterTimeoutMessage 是上报超时丢弃的日志文案（#406）。
+	reporterTimeoutMessage = "[panic] panic reporter timed out; report dropped"
 )
 
 // RecoveryOption 配置 Recovery 中间件。
@@ -28,6 +31,27 @@ type recoveryConfig struct {
 	logger   logx.Logger
 	fields   func(ctx context.Context, req any, pv *chain.PanicError) []any
 	reporter func(ctx context.Context, req any, pv *chain.PanicError)
+	// reporterBudget 是上报钩子的时间预算（#406，缺省 defaultReporterBudget）。
+	reporterBudget time.Duration
+}
+
+// WithRecoveryReporterBudget 设置上报钩子的时间预算（#406）。
+//
+// 钩子在请求 goroutine 内执行时，挂起的上报后端会让每个 panic 请求都等它
+// 返回才能写出 500 ⇒ 上报从观测面劣化成故障放大器。本选项给钩子一个时间
+// 上界：超过预算即**放弃本次上报**（钩子可能仍在后台跑完，但不再被等待），
+// 并记一条 reporter_timeout 日志（component=chainmw-recovery）。
+//
+// 缺省 1s（见 defaultReporterBudget）；d <= 0 回落缺省。
+//
+// ⚠️ 正常（快速）上报的行为**完全不变**：仍在请求 goroutine 内「先上报、
+// 后打日志」完成，顺序、隔离与日志输出与本选项引入前逐字一致。
+//
+// 用法:
+//
+//	chainmw.Recovery(chainmw.WithRecoveryReporterBudget(2 * time.Second))
+func WithRecoveryReporterBudget(d time.Duration) RecoveryOption {
+	return func(c *recoveryConfig) { c.reporterBudget = d }
 }
 
 // WithRecoveryLogger 注入 logger（默认 logx.Delegating("chainmw-recovery")）。
@@ -42,6 +66,15 @@ func WithRecoveryLogger(l logx.Logger) RecoveryOption {
 // （reporter_panic/original_panic 字段）、本次上报被丢弃，不影响原始
 // panic 的日志与错误返回——第三方监控 SDK 恰是最可能 panic 的代码
 // （先例：根包 mw.RecoveryMiddleware 的 safeReport，2026-09-05 复审修复）。
+//
+// ⚠️ 钩子还受**时间预算**约束（#406，缺省 1s，见
+// WithRecoveryReporterBudget）：钩子超过预算仍未返回 ⇒ 本次上报被放弃 + 记
+// reporter_timeout 日志。慢上报后端不得拖住请求路径（每个 panic 请求都要等
+// 它返回才能写出 500 ⇒ 上报从观测面劣化成故障放大器）。正常（快速）上报的
+// 顺序、隔离与日志输出逐字不变。
+//
+// ⚠️ 为实现有界等待，钩子在**独立 goroutine** 内执行 ⇒ 钩子实现不要与
+// 请求路径共享可变状态（并发写同一变量会被 -race 判红）。
 //
 // 与 core/chain.WithPanicReporter 的差异：本钩子带 logx 日志与 panic 隔离，
 // 且参数为 *chain.PanicError（与 Recovery 的错误返回类型一致）。下游以
@@ -61,7 +94,9 @@ func WithRecoveryLogFields(fn func(ctx context.Context, req any, pv *chain.Panic
 // Recovery 返回 panic 恢复中间件（transport 无关内核）。
 //
 // 行为：下游 panic 被捕获为 *chain.PanicError → 经 panic 隔离的监控钩子
-// 上报 → 记 Error 日志 → 以错误返回（链不中断）。上报先于日志（#138）：
+// 上报 → 记 Error 日志 → 以错误返回（链不中断）。上报钩子带**时间预算**
+// （#406，缺省 1s）：挂起的上报后端被放弃并记 reporter_timeout 日志，不得
+// 拖住请求路径（500 写不出的那段时间）。上报先于日志（#138）：
 // 日志路径自身出问题时上报钩子已经执行。下游**以 panic 收编载体形式返回**
 // （例如链上内层的 core/chain.Timeout 已把 panic 收编成错误再上抛、业务
 // handler 透传 async.RunSafe* 的收编结果）走同一上报+日志口径，与「直接
@@ -95,7 +130,8 @@ func WithRecoveryLogFields(fn func(ctx context.Context, req any, pv *chain.Panic
 //
 // 无 transport 上下文时 kind/op 记 "-"。
 func Recovery(opts ...RecoveryOption) chain.Middleware {
-	cfg := &recoveryConfig{logger: recoveryLog}
+	// 上报钩子缺省时间预算（#406）：慢 reporter 不得拖住请求路径。
+	cfg := &recoveryConfig{logger: recoveryLog, reporterBudget: defaultReporterBudget}
 	for _, opt := range opts {
 		opt(cfg)
 	}
@@ -224,15 +260,44 @@ func asPanicError(err error) (pe *chain.PanicError, task string) {
 	return nil, ""
 }
 
-// reportIsolated 在 panic 隔离下调用上报钩子（见 WithRecoveryReporter）。
+// reportIsolated 在 panic 隔离 + 时间预算下调用上报钩子（见
+// WithRecoveryReporter / WithRecoveryReporterBudget）。
+//
+// 两条路径的日志口径与顺序与本预算引入前**逐字一致**：
+//   - 钩子正常返回 ⇒ 无额外日志，直接进入「后打日志」阶段；
+//   - 钩子自身 panic ⇒ 隔离 + 记 reporter_panic 日志（本次上报丢弃），
+//     日志在请求 goroutine 内写 ⇒ 「先上报、后打日志」的顺序不变；
+//   - 钩子超预算 ⇒ 本次上报被放弃 + 记 reporter_timeout 日志（新增信号面）。
 func (c *recoveryConfig) reportIsolated(ctx context.Context, req any, pv *chain.PanicError) {
 	if c.reporter == nil {
 		return
 	}
-	defer func() {
-		if rp := recover(); rp != nil {
-			c.logIsolatedPanic(ctx, reporterPanicMessage, "reporter_panic", rp, pv)
-		}
+	completed, out := runReporterBounded(func() {
+		c.reporter(ctx, req, pv)
+	}, c.reporterBudget)
+	if out.panicked {
+		// 钩子自身 panic 的既有口径：隔离（panic 已在上报 goroutine 内被
+		// recover）+ 记 reporter_panic 日志、本次上报被丢弃，不影响原始
+		// panic 的日志与错误返回。
+		c.logIsolatedPanic(ctx, reporterPanicMessage, "reporter_panic", out.value, pv)
+	}
+	if !completed {
+		c.logReporterTimeout(ctx, pv)
+	}
+}
+
+// logReporterTimeout 记上报超时日志（#406）：钩子超过时间预算仍未返回 ⇒
+// 本次上报被放弃（不阻塞 500 写出），留下可见痕迹——否则「上报后端挂起」
+// 这一形态在服务端零信号（只有客户端看到延迟）。
+//
+// 日志路径自身可能炸（#138 口径）⇒ 隔离后只吞掉，绝不让兜底日志把
+// recovery 自身打穿。
+func (c *recoveryConfig) logReporterTimeout(ctx context.Context, pv *chain.PanicError) {
+	func() {
+		defer func() { _ = recover() }()
+		c.logger.CtxError(ctx, reporterTimeoutMessage,
+			"reporter_timeout", c.reporterBudget.String(),
+			"original_panic", panicSafeText(pv.Value),
+		)
 	}()
-	c.reporter(ctx, req, pv)
 }

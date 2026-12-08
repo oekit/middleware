@@ -83,6 +83,68 @@ sig, err := mw.GatewaySign(trust, c) // 身份头已注入后调用
 c.Request.Header.Set("X-Auth-Signature", sig)
 ```
 
+### 限流：按 key 动态配额
+
+固定配额（`WithRateLimit(rate, burst)`）之外，`WithRateLimitRateFunc` 支持**逐请求
+解析配额**——按用户套餐/接口档位给不同客户不同的每分钟配额。
+
+⚠️ **稳定性不变量**：对同一个限流 key，解析出的配额必须**稳定**——要么**配额档位
+进 key**（key 随档位变化），要么**一个 key 稳定映射到唯一档位**。动态配额以
+`(perMin, burst)` 指纹换桶：**指纹变了就换一只满桶**（不保留旧桶余量）。
+
+```go
+// ✅ 正确：档位进 key ⇒ 每个档位各自成桶
+h.Use(mw.RateLimitMiddleware(
+    mw.WithRateLimitKeyFunc(func(c *app.RequestContext) string {
+        return planID(c) + "|" + clientID(c)
+    }),
+    mw.WithRateLimitRateFunc(func(c *app.RequestContext) (int, int) {
+        plan := loadPlan(c)
+        return plan.QuotaPerMin, plan.Burst
+    }),
+))
+```
+
+❌ **错误用法**（只配 RateFunc、沿用默认 IP 分桶）：同一 NAT 出口 IP 下的不同
+套餐用户共用一个 key ⇒ 互相覆盖档位 ⇒ 每个请求都拿一只满桶 ⇒ 限流被**静默
+缴械**（既不 429，也不触发 OverCapHits/Evictions——失效方向是放松，最难发现）：
+
+```go
+// ❌ 照抄即踩：缺 WithRateLimitKeyFunc（旧的 canonical 示例，已在 godoc 点名）
+h.Use(mw.RateLimitMiddleware(
+    mw.WithRateLimitRateFunc(func(c *app.RequestContext) (int, int) {
+        plan := loadPlan(c)
+        return plan.QuotaPerMin, plan.Burst
+    }),
+))
+```
+
+运行期信号：同一 key 的配额档位连续两次变化即触发 bucket thrash 告警
+（component=middleware-ratelimit，字段 key/changes/per_min/burst）——抖动是这类
+配置错误的唯一信号。
+
+⚠️ **坏值必须自行兜底**：`RateFunc` 逐请求调用，配置源偶发坏值（行缺失、键
+瞬时被删）会让中间件在**该请求内 panic**——未挂 Recovery 的栈里 panic 直接
+冲垮连接（客户端 connection reset、无 500、无服务端日志），挂了 Recovery 则是
+持续 500 风暴。需要「中间件代为拒绝」的可选逃生口：
+`WithRateLimitInvalidRateAction(mw.RateLimitInvalidRateReject)` → 坏值降级为
+拒绝该请求（503）+ 一条限频的作用域错误日志；**缺省仍是当场 panic**（fail-fast，
+行为逐字不变）。
+
+容量护栏（防 key 刷表）：自定义 KeyFunc（从 header 取 API key 等）被刷时，限流
+表会一路涨到清扫窗口上限（缺省 10 分钟），而清扫持全表独占写锁遍历——大表下
+周期性卡全部 key 的快路径。`WithRateLimitMaxEntries(n)` 给表设上限：表满后
+**未登记的 key** 被护栏拒绝（429），已登记 key 不受影响（换桶热更不被卡）；
+护栏拒绝额外记一条 Warn 日志（"ratelimit over capacity guard rejected new key"，
+带 over_cap_hits 计数），可与「配额打满」区分。
+
+```go
+h.Use(mw.RateLimitMiddleware(
+    mw.WithRateLimit(100, 200),
+    mw.WithRateLimitMaxEntries(10000), // 防 key 刷表
+))
+```
+
 ### 适用边界：响应体自管的服务
 
 `DefaultMiddleware` 面向「响应契约统一、由中间件包装」的服务——handler 用 `SuccessResp`/`ErrorResp`
