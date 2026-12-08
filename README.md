@@ -21,7 +21,7 @@ go get github.com/oekit/middleware@v0.30.0
 | 包 | import 路径 | 做什么 |
 |---|---|---|
 | `mw`（模块根包） | `github.com/oekit/middleware` | `DefaultMiddleware` 一键标准栈：TraceID → Recovery → Response → AccessLog（零指标强制；`DisableResponseWrap` 响应自管形态、`AccessLogOptions` 透传落库 sink）；`MinimalMiddleware` 最小安全栈（TraceID → Recovery）；另有 Prometheus 指标/RateLimit/BearerTokenAuth/SmartAuth+SmartRBAC 双模式认证鉴权/I18n/Fail/Shedding 等；RateLimit 另支持按 key 动态配额（`WithRateLimitRateFunc` 逐请求解析每分钟配额与突发容量，配额变更即时生效） |
-| `chainmw` | `github.com/oekit/middleware/chainmw` | transport 感知的框架无关中间件（core/chain 内核）：`AccessLog`/`Recovery`/`MetadataPropagate`——根包 mw 栈复用其内核（薄壳），kitex 经 ToKitex 桥接同步获得同等能力 |
+| `chainmw` | `github.com/oekit/middleware/chainmw` | transport 感知的框架无关中间件（core/chain 内核）：`AccessLog`/`Recovery`/`MetadataPropagate`——根包 mw 栈复用其内核（薄壳），kitex 经 ToKitex 桥接同步获得同等能力；Recovery 的 panic 上报钩子带时间预算（`WithRecoveryReporterBudget`，缺省 1s，#406） |
 | `contrib` | `github.com/oekit/middleware/contrib` | hertz-contrib 桥接：JWT/Sessions/Swagger/CSRF/pprof/Debug/Gzip/ETag/BasicAuth/ReverseProxy/Sentinel/Lark |
 | `hmw` | `github.com/oekit/middleware/hmw` | requestid/trace_id 注入 RequestContext 与标准 context |
 
@@ -212,6 +212,27 @@ user.POST("/history", charge.RateLimit(...), charge.GetHistory)
 
 无论哪种形态 **Recovery 都是硬性要求**：Hertz 无默认 PanicHandler，缺失则 panic 直接断连；
 `RecoveryMiddleware(WithRecoveryErrorHandler(...))` 可换成你自己的 500 响应体。
+
+### panic 上报钩子时间预算（#406）
+
+Recovery 的监控上报钩子（`chainmw.WithRecoveryReporter` / 根包
+`mw.WithPanicReporter`）带**时间预算**约束：`chainmw.WithRecoveryReporterBudget`
+缺省 **1s**（`d <= 0` 回落缺省），钩子超过预算仍未返回 ⇒ 放弃本次上报并记
+`reporter_timeout` 日志（component=chainmw-recovery，字段 `reporter_timeout` /
+`original_panic`）——挂起的上报后端不得拖住请求路径（否则每个 panic 请求都要
+等它返回才能写出 500，上报从观测面劣化成故障放大器，且挂起本身零信号）。
+为实现有界等待，钩子在**独立 goroutine** 内执行（不要与请求路径共享可变状态）；
+正常（快速）上报的「先上报、后打日志」顺序、panic 隔离与日志输出逐字不变。
+根包 `mw.WithPanicReporter` 的上报同样经 chainmw 内核执行，**继承该预算约束**。
+
+```go
+// chainmw 侧：调大预算（缺省 1s）
+h.Use(chainmw.Recovery(chainmw.WithRecoveryReporter(report),
+    chainmw.WithRecoveryReporterBudget(2*time.Second)))
+
+// 根包薄壳：同样受预算约束（缺省 1s）
+h.Use(mw.RecoveryMiddleware(mw.WithPanicReporter(&mySentry{...})))
+```
 
 ## 边界
 
