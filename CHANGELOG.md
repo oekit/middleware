@@ -1,5 +1,9 @@
 
 
+## [v0.30.0] — 2026-12-08
+
+- feat(ratelimit): 补 RateFunc↔KeyFunc 稳定性不变量与换桶抖动观测（#403）、主构造器 maxEntries 容量护栏入口（#404）与坏值 opt-in 拒绝逃生口（#405）; fix(chainmw): panic 上报钩子加时间预算防止拖住请求路径（#406）; chore(api-lifecycle): 接入 4 包 API 生命周期清单（#401）
+
 ## [v0.29.0] — 2026-12-07
 
 - feat(ratelimit): 按 key 动态配额入口 WithRateLimitRateFunc——每请求解析 (perMin, burst)，配额变更即时生效（换桶语义），走 concurrency AllowWithRateWithRetryAfter 组合入口（速率热更+容量护栏判定一次锁内完成，overCap 显式化）；导出 RateLimitReject 拒绝响应写回单点（429 + Retry-After + X-RateLimit-Reset）；并发地板 v0.44.0（middleware#396）
