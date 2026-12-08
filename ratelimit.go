@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/cloudwego/hertz/pkg/app"
@@ -46,6 +47,12 @@ type RateLimitOptions struct {
 	// WithMaxEntries）；RateLimitMiddlewareWithLimiter 用的是调用方自建的
 	// keyed，容量护栏由调用方在自建时自行配置。
 	MaxEntries int
+
+	// InvalidRateAction 决定 RateFunc 返回非法配额时的处置动作（#405）。
+	// 缺省 RateLimitInvalidRatePanic（当场 panic，fail-fast，行为与本选项
+	// 引入前逐字一致）；opt-in RateLimitInvalidRateReject 改为拒绝该请求
+	// （503）+ 一条限频的作用域错误日志，不 panic。
+	InvalidRateAction RateLimitInvalidRateAction
 
 	// SkipPaths 豁免限流的路径模式列表（支持 glob，与 WithAccessLogSkipPaths
 	// 同口径）。命中的请求整请求绕过限流：不占配额、不写限流响应头。
@@ -165,6 +172,50 @@ func WithLimiterTTL(ttl time.Duration) RateLimitOption {
 func WithRateLimitMaxEntries(n int) RateLimitOption {
 	return func(o *RateLimitOptions) {
 		o.MaxEntries = n
+	}
+}
+
+// RateLimitInvalidRateAction 决定 RateFunc 返回非法配额时的处置动作（#405）。
+type RateLimitInvalidRateAction int
+
+const (
+	// RateLimitInvalidRatePanic 缺省动作：非法配额当场 panic（fail-fast）——
+	// 配置错误当场暴露，不静默退化成「永久全拒」（那会让线上流量被无声拦死）。
+	// ⚠️ 该动作对**逐请求坏数据**是最坏形态：RateFunc 逐请求调用，配置行
+	// 缺失/瞬时被删会让每个请求都 panic——未挂 Recovery 的栈里 panic 直接冲垮
+	// 连接（客户端 connection reset，无 500、无服务端日志）。
+	RateLimitInvalidRatePanic RateLimitInvalidRateAction = iota
+
+	// RateLimitInvalidRateReject opt-in 动作：非法配额不 panic，改为拒绝该
+	// 请求（503）+ 一条**限频**的作用域错误日志（同一中间件实例只记首次，
+	// 不刷屏）。适合「配置源偶发缺行」形态：坏数据降级为拒绝，而不是把
+	// 每个请求都变成一次断连。
+	RateLimitInvalidRateReject
+)
+
+// WithRateLimitInvalidRateAction 设置 RateFunc 返回非法配额时的处置动作
+// （#405）。
+//
+// 缺省 RateLimitInvalidRatePanic：行为与本选项引入前**逐字一致**（当场
+// panic，fail-fast）。opt-in RateLimitInvalidRateReject：改为拒绝该请求
+// （503，写统一错误体并 Abort）+ 一条限频的作用域错误日志，不 panic。
+//
+// ⚠️ 选 reject 的前提：调用方仍应自行保证 RateFunc 对坏值有兜底——reject
+// 只是把「逐请求断连」降级为「逐请求 503」，配置源持续坏值时流量照样被
+// 拒。
+//
+// ⚠️ 构造期非法值（未知动作值）直接 panic（fail-fast，与本仓构造期口径
+// 一致）。
+//
+// 用法:
+//
+//	mw.RateLimitMiddleware(
+//	    mw.WithRateLimitRateFunc(loadQuota),
+//	    mw.WithRateLimitInvalidRateAction(mw.RateLimitInvalidRateReject),
+//	)
+func WithRateLimitInvalidRateAction(action RateLimitInvalidRateAction) RateLimitOption {
+	return func(o *RateLimitOptions) {
+		o.InvalidRateAction = action
 	}
 }
 
@@ -310,6 +361,12 @@ func newRateLimitOptions(opts ...RateLimitOption) *RateLimitOptions {
 	// 容量护栏上限的构造期 fail-fast（#404）：负值是误配，构造期炸响。
 	if cfg.MaxEntries < 0 {
 		panic(fmt.Sprintf("mw.RateLimitMiddleware: max entries must be >= 0, got %d", cfg.MaxEntries))
+	}
+	// 非法配额处置动作的构造期 fail-fast（#405）：未知动作值是误配。
+	switch cfg.InvalidRateAction {
+	case RateLimitInvalidRatePanic, RateLimitInvalidRateReject:
+	default:
+		panic(fmt.Sprintf("mw.RateLimitMiddleware: invalid rate action %d", cfg.InvalidRateAction))
 	}
 	if cfg.KeyFunc == nil {
 		cfg.KeyFunc = defaultIPKey
@@ -487,6 +544,9 @@ func newRateLimitHandler(keyed *ratelimit.KeyedLimiter, cfg *RateLimitOptions) a
 func newDynamicRateLimitHandler(keyed *ratelimit.KeyedLimiter, cfg *RateLimitOptions) app.HandlerFunc {
 	// tierTracker is the per-instance tier thrash observer.
 	tierTracker := newRateTierTracker()
+	// invalidQuotaLogged 是非法配额错误日志的限频标志（#405）：同一实例只记
+	// 首次，避免坏值持续时刷屏。
+	var invalidQuotaLogged atomic.Bool
 	return func(ctx context.Context, c *app.RequestContext) {
 		// 白名单路径整请求绕过限流：不占配额、不写限流响应头（同固定配额路径）。
 		if len(cfg.SkipPaths) > 0 && pathx.MatchesPath(cfg.SkipPaths, string(c.Request.URI().Path())) {
@@ -495,7 +555,27 @@ func newDynamicRateLimitHandler(keyed *ratelimit.KeyedLimiter, cfg *RateLimitOpt
 		}
 
 		key := cfg.KeyFunc(c)
-		perMin, burst := normalizeRateQuota(cfg.RateFunc(c))
+		perMin, burst, reason := resolveRateQuota(cfg.RateFunc(c))
+		if reason != "" {
+			// 非法配额处置（#405）：缺省沿用 panic（fail-fast，配置错误当场暴露，
+			// 行为与本选项引入前逐字一致）；opt-in 的 reject 动作改为拒绝该请求
+			// + 一条限频的作用域错误日志，不 panic。
+			if cfg.InvalidRateAction != RateLimitInvalidRateReject {
+				panic("mw.RateLimitMiddleware: " + reason)
+			}
+			// 限频：同一中间件实例只记首次（不刷屏）——坏值可能持续出现，逐条
+			// 记日志会把观测面本身变成故障放大器。后续坏值请求照样被拒绝
+			// （响应面 503），可从访问日志/响应码观察。
+			if invalidQuotaLogged.CompareAndSwap(false, true) {
+				rateLimitLog.CtxError(ctx, "ratelimit invalid quota rejected request",
+					"key", key,
+					"reason", reason,
+					"per_min", perMin,
+					"burst", burst)
+			}
+			ErrorResp(c, 503, "rate limit quota unavailable")
+			return
+		}
 		// token 是 (perMin, burst) 的组合指纹（不是真实速率，见 rateQuotaToken）。
 		token := rateQuotaToken(perMin, burst)
 		// 换桶抖动观测（#403）：同一 key 的配额档位反复变化 = 抖动 = 「key 与
@@ -552,29 +632,32 @@ func newDynamicRateLimitHandler(keyed *ratelimit.KeyedLimiter, cfg *RateLimitOpt
 	}
 }
 
-// normalizeRateQuota 校验并归一动态配额解析结果（perMin 每分钟请求数、burst
-// 突发容量）。
+// resolveRateQuota 校验并归一动态配额解析结果（perMin 每分钟请求数、burst
+// 突发容量），**不 panic**：非法值以 reason 文案返回（空串 = 合法）。
 //
 // 归一：burst == 0 ⇒ burst = perMin（允许一整分钟的配额一次性突发）。
 //
-// 非法值（perMin <= 0、burst < 0、超过 int32 位宽）直接 panic——**首次解析
-// 即炸**（fail-fast）：配置错误当场暴露，不静默退化成「永久全拒」（那会让
-// 线上流量被无声拦死，且故障现场离配置源最远）。panic 文案沿用构造期
-// "mw.RateLimitMiddleware:" 前缀风格。
-func normalizeRateQuota(perMin, burst int) (int, int) {
+// 非法值（perMin <= 0、burst < 0、超过 int32 位宽）返回 reason，由调用方按
+// RateLimitOptions.InvalidRateAction 处置（#405）：缺省 panic（fail-fast，
+// 行为与本选项引入前逐字一致），opt-in reject 改为拒绝该请求。reason 文案
+// 沿用构造期 "mw.RateLimitMiddleware:" 前缀风格（由调用方拼接）。
+//
+// 非法路径返回**原始** perMin/burst（不返回归一值）：拒绝路径的错误日志要
+// 记坏值本身（per_min=0 与 per_min=-1 是两种不同故障）。
+func resolveRateQuota(perMin, burst int) (int, int, string) {
 	if perMin <= 0 {
-		panic(fmt.Sprintf("mw.RateLimitMiddleware: rate func returned invalid perMin=%d (must be > 0) — 每分钟配额非正会静默退化成永久全拒", perMin))
+		return perMin, burst, fmt.Sprintf("rate func returned invalid perMin=%d (must be > 0) — 每分钟配额非正会静默退化成永久全拒", perMin)
 	}
 	if burst < 0 {
-		panic(fmt.Sprintf("mw.RateLimitMiddleware: rate func returned invalid burst=%d (must be >= 0)", burst))
+		return perMin, burst, fmt.Sprintf("rate func returned invalid burst=%d (must be >= 0)", burst)
 	}
 	if burst == 0 {
 		burst = perMin
 	}
 	if perMin > math.MaxInt32 || burst > math.MaxInt32 {
-		panic(fmt.Sprintf("mw.RateLimitMiddleware: rate func returned quota out of range perMin=%d burst=%d (must be <= %d)", perMin, burst, math.MaxInt32))
+		return perMin, burst, fmt.Sprintf("rate func returned quota out of range perMin=%d burst=%d (must be <= %d)", perMin, burst, math.MaxInt32)
 	}
-	return perMin, burst
+	return perMin, burst, ""
 }
 
 // rateQuotaToken 是 (perMin, burst) 组合的**指纹**，不是真实速率——它只喂给

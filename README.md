@@ -123,6 +123,14 @@ h.Use(mw.RateLimitMiddleware(
 （component=middleware-ratelimit，字段 key/changes/per_min/burst）——抖动是这类
 配置错误的唯一信号。
 
+⚠️ **坏值必须自行兜底**：`RateFunc` 逐请求调用，配置源偶发坏值（行缺失、键
+瞬时被删）会让中间件在**该请求内 panic**——未挂 Recovery 的栈里 panic 直接
+冲垮连接（客户端 connection reset、无 500、无服务端日志），挂了 Recovery 则是
+持续 500 风暴。需要「中间件代为拒绝」的可选逃生口：
+`WithRateLimitInvalidRateAction(mw.RateLimitInvalidRateReject)` → 坏值降级为
+拒绝该请求（503）+ 一条限频的作用域错误日志；**缺省仍是当场 panic**（fail-fast，
+行为逐字不变）。
+
 容量护栏（防 key 刷表）：自定义 KeyFunc（从 header 取 API key 等）被刷时，限流
 表会一路涨到清扫窗口上限（缺省 10 分钟），而清扫持全表独占写锁遍历——大表下
 周期性卡全部 key 的快路径。`WithRateLimitMaxEntries(n)` 给表设上限：表满后

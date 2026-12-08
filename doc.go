@@ -74,6 +74,17 @@
 // （component=middleware-ratelimit，字段 key/changes/per_min/burst）——抖动是
 // 这类配置错误的唯一信号（无 429、无 OverCapHits/Evictions 变化）。
 //
+// # 非法配额的处置（#405）
+//
+// RateFunc 逐请求调用 ⇒ 配置源偶发坏值（行缺失、键瞬时被删）会在**该请求
+// 内** panic：未挂 Recovery 的栈里 panic 直接冲垮连接（客户端 connection
+// reset、无 500、无服务端日志），挂了 Recovery 则是持续 500 风暴。
+// ⇒ RateFunc 必须自行兜底坏值，不要把非法值透传给中间件。
+//
+// opt-in 逃生口：WithRateLimitInvalidRateAction(mw.RateLimitInvalidRateReject)
+// 把坏值降级为「拒绝该请求（503）+ 一条限频的作用域错误日志」；缺省仍是
+// RateLimitInvalidRatePanic（当场 panic，fail-fast，行为逐字不变）。
+//
 // # 快速接入
 //
 // 在 main.go 中注册中间件（推荐用 DefaultMiddleware 一键注册，或手动按顺序）：
