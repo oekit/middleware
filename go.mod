@@ -22,7 +22,7 @@ require (
 	github.com/larksuite/oapi-sdk-go/v3 v3.14.0
 	github.com/oekit/authx v0.17.1
 	github.com/oekit/concurrency v0.44.0
-	github.com/oekit/core/transport/hertzbridge v0.1.1
+	github.com/oekit/core/transport/hertzbridge v0.1.2
 	github.com/oekit/logx v0.15.0
 	github.com/oekit/metrics v0.4.3
 	github.com/oekit/registry v0.11.3
@@ -81,7 +81,7 @@ require (
 	github.com/klauspost/cpuid/v2 v2.2.10 // indirect
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
 	github.com/oekit/core v0.23.0
-	github.com/oekit/pkg v0.73.0
+	github.com/oekit/pkg v0.74.0
 	github.com/pkg/errors v0.9.1 // indirect
 	github.com/prometheus/client_model v0.6.3 // indirect
 	github.com/prometheus/common v0.72.0 // indirect
