@@ -79,8 +79,23 @@ type RateLimitOptions struct {
 	// 判定在同一次锁内完成，容量护栏拒绝显式化为 overCap——消费方不必再靠
 	// CurrentRate 反解「同速率已登记 vs 表满拒绝」的二义。
 	//
-	// ⚠️ perMin <= 0 或 burst < 0 视为配置错误，**首次解析即 panic**（fail-fast，
-	// 不静默退化成「永久全拒」——那会让线上流量被无声拦死）。
+	// ⚠️ **稳定性不变量**（#403）：对同一个限流 key，本函数解析出的配额必须
+	// 稳定——要么配额档位本身就是 key 的组成部分（key 随档位变化），要么一个
+	// key 稳定映射到唯一档位。
+	//
+	// 违反该不变量的形态是**错误用法**：默认 KeyFunc 按 RemoteAddr 去端口分桶
+	// （见 defaultIPKey），同一 NAT 出口 IP 下的不同套餐用户共用一个 key ⇒
+	// 每个请求都重新装一只**满桶**（换桶不保留余量）⇒ 限流被静默缴械：既不
+	// 429，也不触发 OverCapHits/Evictions 任何信号——失效方向是**放松**，比
+	// 拒绝更难发现。正确形态见 WithRateLimitRateFunc 的示例。
+	//
+	// ⚠️ **坏值后果**（#405）：本函数逐请求调用，解析失败（配置行缺失、配置键
+	// 瞬时被删）时若把非法值（perMin <= 0 / burst < 0）透传出来，中间件会在
+	// **该请求内 panic**——未挂 Recovery 的栈里 panic 直接冲垮连接（客户端
+	// connection reset，无 500、无服务端日志）；挂了 Recovery 则是对该用户的
+	// 持续 500 风暴。**本函数必须自行兜底坏值**（回退到保守配额，或自行拒绝
+	// 该请求），不要把非法值透传给中间件。需要「中间件代为拒绝」的可选处置见
+	// WithRateLimitInvalidRateAction（opt-in，缺省保持既有 panic 语义）。
 	RateFunc func(c *app.RequestContext) (perMin int, burst int)
 }
 
@@ -182,20 +197,50 @@ func WithRateLimitOnReject(fn func(c *app.RequestContext, retryAfter time.Durati
 // （0 ⇒ 取 perMin，即允许一整分钟的配额一次性突发）。每次请求解析一次，
 // 配额随请求变化即时生效（换桶语义：配额变了即换桶、不保留旧桶余量）。
 //
-// 典型用法：按用户档位/套餐等级给不同客户不同的每分钟配额——
+// # 稳定性不变量（#403）——必读
+//
+// 对同一个限流 key，fn 解析出的配额必须**稳定**：要么**配额档位进 key**（key
+// 随档位变化），要么**一个 key 稳定映射到唯一档位**。
+//
+// 违反该不变量的形态是**错误用法**（旧的 canonical 示例恰是该形态，已在此点名）：
+// 只配 WithRateLimitRateFunc、不配 WithRateLimitKeyFunc ⇒ 沿用默认 IP 分桶
+// （按 RemoteAddr 去端口）。同一 NAT 出口 IP 下的两个不同套餐用户会互相覆盖
+// 配额档位 ⇒ 每个请求都重新装一只**满桶** ⇒ 限流被静默缴械：既不 429，也不
+// 触发 OverCapHits/Evictions 任何信号（失效方向是放松，比拒绝更难发现）。
+//
+// ✅ 正确形态：key 里带上配额档位（plan id）+ 客户端身份——
 //
 //	mw.RateLimitMiddleware(
+//	    mw.WithRateLimitKeyFunc(func(c *app.RequestContext) string {
+//	        return planID(c) + "|" + clientID(c) // 档位进 key ⇒ 每档位各自成桶
+//	    }),
 //	    mw.WithRateLimitRateFunc(func(c *app.RequestContext) (int, int) {
 //	        plan := loadPlan(c)
 //	        return plan.QuotaPerMin, plan.Burst
 //	    }),
 //	)
 //
+// ❌ 错误形态（= 旧 canonical 示例，照抄即踩）：只配 RateFunc、沿用默认 IP
+// 分桶——配额档位不在 key 里 ⇒ 同 key 的档位一变就换满桶——
+//
+//	mw.RateLimitMiddleware(
+//	    mw.WithRateLimitRateFunc(func(c *app.RequestContext) (int, int) {
+//	        plan := loadPlan(c) // 按用户套餐解析配额
+//	        return plan.QuotaPerMin, plan.Burst
+//	    }),
+//	    // ⚠️ 缺 WithRateLimitKeyFunc ⇒ 同一 NAT 出口 IP 的不同套餐用户共用一个
+//	    // key ⇒ 档位互相覆盖 ⇒ 限流静默失效（#403）。
+//	)
+//
 // ⚠️ 动态模式下**不需要** WithRateLimit（配额由本函数逐请求决定）；两者同时
 // 设置时以本函数为准。
 //
-// ⚠️ fn 返回 perMin <= 0 或 burst < 0 会在首次解析该请求时 panic（配置错误
-// 当场暴露，不静默退化成「永久全拒」）。
+// ⚠️ **坏值必须自行兜底**（#405）：fn 逐请求调用，解析失败时若透传非法值
+// （perMin <= 0 / burst < 0），中间件会在该请求内 panic——未挂 Recovery 的栈
+// 里 panic 直接冲垮连接（客户端 connection reset，无 500、无服务端日志），
+// 挂了 Recovery 则是持续 500 风暴。fn 必须对坏值自行兜底（回退保守配额或
+// 自行拒绝该请求）。需要「中间件代为拒绝」的可选处置见
+// WithRateLimitInvalidRateAction（opt-in，缺省保持既有 panic 语义不变）。
 func WithRateLimitRateFunc(fn func(c *app.RequestContext) (perMin int, burst int)) RateLimitOption {
 	return func(o *RateLimitOptions) {
 		o.RateFunc = fn
@@ -370,6 +415,8 @@ func newRateLimitHandler(keyed *ratelimit.KeyedLimiter, cfg *RateLimitOptions) a
 // 换桶语义：速率元数据（token）不变 ⇒ 复用旧桶、保留余量；变了 ⇒ 换桶、
 // 不保留旧桶余量——与 concurrency 速率热更同款。
 func newDynamicRateLimitHandler(keyed *ratelimit.KeyedLimiter, cfg *RateLimitOptions) app.HandlerFunc {
+	// tierTracker is the per-instance tier thrash observer.
+	tierTracker := newRateTierTracker()
 	return func(ctx context.Context, c *app.RequestContext) {
 		// 白名单路径整请求绕过限流：不占配额、不写限流响应头（同固定配额路径）。
 		if len(cfg.SkipPaths) > 0 && pathx.MatchesPath(cfg.SkipPaths, string(c.Request.URI().Path())) {
@@ -381,6 +428,18 @@ func newDynamicRateLimitHandler(keyed *ratelimit.KeyedLimiter, cfg *RateLimitOpt
 		perMin, burst := normalizeRateQuota(cfg.RateFunc(c))
 		// token 是 (perMin, burst) 的组合指纹（不是真实速率，见 rateQuotaToken）。
 		token := rateQuotaToken(perMin, burst)
+		// 换桶抖动观测（#403）：同一 key 的配额档位反复变化 = 抖动 = 「key 与
+		// 配额档位不对齐」这一配置错误的运行期唯一信号（既不 429，也不触发
+		// OverCapHits/Evictions 任何计数——失效方向是放松，最难发现）。
+		// 达到阈值时告警一次（不刷屏）：合法的一次档位热更（套餐升级）不会
+		// 触发；同一 key 连续两次变化即呈现来回换桶形态。
+		if changes, tracked := tierTracker.observe(key, token); tracked && changes == rateTierThrashThreshold {
+			rateLimitLog.CtxWarn(ctx, "ratelimit quota tier changed repeatedly for the same key (bucket thrash)",
+				"key", key,
+				"changes", changes,
+				"per_min", perMin,
+				"burst", burst)
+		}
 		// 每秒速率 = perMin/60（不按整数秒取整——rate.Every(time.Minute/perMin)
 		// 会把 perMin=7 折成 8 秒一档，实际速率偏高 7%）。
 		rps := rate.Limit(float64(perMin) / 60.0)

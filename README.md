@@ -83,6 +83,46 @@ sig, err := mw.GatewaySign(trust, c) // 身份头已注入后调用
 c.Request.Header.Set("X-Auth-Signature", sig)
 ```
 
+### 限流：按 key 动态配额
+
+固定配额（`WithRateLimit(rate, burst)`）之外，`WithRateLimitRateFunc` 支持**逐请求
+解析配额**——按用户套餐/接口档位给不同客户不同的每分钟配额。
+
+⚠️ **稳定性不变量**：对同一个限流 key，解析出的配额必须**稳定**——要么**配额档位
+进 key**（key 随档位变化），要么**一个 key 稳定映射到唯一档位**。动态配额以
+`(perMin, burst)` 指纹换桶：**指纹变了就换一只满桶**（不保留旧桶余量）。
+
+```go
+// ✅ 正确：档位进 key ⇒ 每个档位各自成桶
+h.Use(mw.RateLimitMiddleware(
+    mw.WithRateLimitKeyFunc(func(c *app.RequestContext) string {
+        return planID(c) + "|" + clientID(c)
+    }),
+    mw.WithRateLimitRateFunc(func(c *app.RequestContext) (int, int) {
+        plan := loadPlan(c)
+        return plan.QuotaPerMin, plan.Burst
+    }),
+))
+```
+
+❌ **错误用法**（只配 RateFunc、沿用默认 IP 分桶）：同一 NAT 出口 IP 下的不同
+套餐用户共用一个 key ⇒ 互相覆盖档位 ⇒ 每个请求都拿一只满桶 ⇒ 限流被**静默
+缴械**（既不 429，也不触发 OverCapHits/Evictions——失效方向是放松，最难发现）：
+
+```go
+// ❌ 照抄即踩：缺 WithRateLimitKeyFunc（旧的 canonical 示例，已在 godoc 点名）
+h.Use(mw.RateLimitMiddleware(
+    mw.WithRateLimitRateFunc(func(c *app.RequestContext) (int, int) {
+        plan := loadPlan(c)
+        return plan.QuotaPerMin, plan.Burst
+    }),
+))
+```
+
+运行期信号：同一 key 的配额档位连续两次变化即触发 bucket thrash 告警
+（component=middleware-ratelimit，字段 key/changes/per_min/burst）——抖动是这类
+配置错误的唯一信号。
+
 ### 适用边界：响应体自管的服务
 
 `DefaultMiddleware` 面向「响应契约统一、由中间件包装」的服务——handler 用 `SuccessResp`/`ErrorResp`
