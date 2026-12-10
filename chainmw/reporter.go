@@ -1,6 +1,7 @@
 package chainmw
 
 import (
+	"sync"
 	"time"
 
 	"github.com/oekit/concurrency/async"
@@ -43,13 +44,24 @@ type reporterOutcome struct {
 // 发版后由编排方收敛两端（把本函数替换为 chain.RunReporter 调用即可）。
 //
 // 有意差异：core 版只回 completed（core 是零依赖契约包，没有日志面可记上报
-// 失败）；本版额外回传 panic 载荷——本包要保留既有 reporter_panic 日志输出
-// （隔离 + 记日志 + 丢弃本次上报）。
-func runReporterBounded(report func(), budget time.Duration) (completed bool, out reporterOutcome) {
+// 失败）；本版额外回传 panic 载荷 + onDiscard 回调——本包要保留既有
+// reporter_panic 日志输出（隔离 + 记日志 + 丢弃本次上报），且超时放弃路径下
+// 钩子**之后**才 panic 的载荷经 onDiscard 就地补记（审计 P3-2：慢炸形态的
+// reporter_panic 信号不静默丢失）。
+func runReporterBounded(report func(), budget time.Duration, onDiscard func(reporterOutcome)) (completed bool, out reporterOutcome) {
 	if budget <= 0 {
 		budget = defaultReporterBudget
 	}
-	ch := make(chan reporterOutcome, 1)
+	// 无缓冲 channel + abandoned 关闭信号（审计 P3-2 收口）：调用方超时
+	// 放弃时 abandon() 关闭信号，钩子 goroutine 的回传 select 落到
+	// abandoned 分支——「钩子在放弃**之后**才 panic」的载荷经 onDiscard
+	// 就地补记，不再静默丢进无人读的缓冲（慢炸形态的 reporter_panic 信号
+	// 零痕迹）。两通道同时就绪时取值随机，但任一路径均安全（completed=true
+	// 带载荷，或超时 + onDiscard 补记）。
+	ch := make(chan reporterOutcome)
+	abandoned := make(chan struct{})
+	var abandonOnce sync.Once
+	abandon := func() { abandonOnce.Do(func() { close(abandoned) }) }
 	// 不用裸 go func（本仓硬规则）：async.GoSafeLabeled 提供 panic 收编与任务标签。
 	async.GoSafeLabeled("chainmw.recovery.reporter", func() {
 		o := reporterOutcome{}
@@ -58,8 +70,13 @@ func runReporterBounded(report func(), budget time.Duration) (completed bool, ou
 				o.panicked = true
 				o.value = rp
 			}
-			// 缓冲 channel：调用方超时放弃后本发送不阻塞（钩子仍在后台跑完）。
-			ch <- o
+			select {
+			case ch <- o:
+			case <-abandoned:
+				if onDiscard != nil {
+					onDiscard(o)
+				}
+			}
 		}()
 		report()
 	})
@@ -69,6 +86,7 @@ func runReporterBounded(report func(), budget time.Duration) (completed bool, ou
 	case o := <-ch:
 		return true, o
 	case <-timer.C:
+		abandon()
 		return false, reporterOutcome{}
 	}
 }
