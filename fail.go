@@ -37,7 +37,10 @@ type failOptions struct {
 
 // WithNotFoundChecker 设置 Fail 的"资源未找到"错误检查器。
 // 传入 nil 时使用全局默认 checker。
-func WithNotFoundChecker(checker func(error) bool) FailOption {
+// 参数类型为命名类型 [NotFoundErrChecker]（2026-12-10 第五波：与包内其他
+// Option 收命名类型的习语对齐；Go 赋值兼容——func(error) bool 字面量与
+// 同形态函数值可直接传入，调用方零改动）。
+func WithNotFoundChecker(checker NotFoundErrChecker) FailOption {
 	return func(o *failOptions) {
 		o.notFoundChecker = checker
 	}
