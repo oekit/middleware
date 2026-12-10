@@ -135,6 +135,14 @@ func Recovery(opts ...RecoveryOption) chain.Middleware {
 	for _, opt := range opts {
 		opt(cfg)
 	}
+	// 预算构造期归一（审计 P3-1 收口）：WithRecoveryReporterBudget(d<=0)
+	// 的「回落缺省」承诺此前只在 runReporterBounded 内兑现，生效值 1s 与
+	// reporter_timeout 日志字段打印的原始配置值（如 0s）失真。归一后 cfg
+	// 里的值恒为生效值，日志字段如实；runReporterBounded 内的兜底保留为
+	// 双保险。
+	if cfg.reporterBudget <= 0 {
+		cfg.reporterBudget = defaultReporterBudget
+	}
 	return func(next chain.Handler) chain.Handler {
 		return func(ctx context.Context, req any) (resp any, err error) {
 			defer func() {
@@ -272,9 +280,24 @@ func (c *recoveryConfig) reportIsolated(ctx context.Context, req any, pv *chain.
 	if c.reporter == nil {
 		return
 	}
+	// 预算对 ctx-aware 后端可见（审计 P2-1 收口）：reporter 收到的 ctx 派生
+	// 预算 deadline——预算耗尽时请求 goroutine 放弃等待，本 defer cancel 同点
+	// 触发，尊重 ctx 的上报后端（如带 ctx 的 http 调用）随之退出，不再出现
+	// 「ctx-blind 挂死 reporter ⇒ 每个 panic 泄漏 1 条 goroutine」的无界积累。
+	// ctx-blind 后端语义不变：钩子可能仍在后台跑完，仅不被等待。
+	reportCtx, cancelReporterCtx := context.WithTimeout(ctx, c.reporterBudget)
+	defer cancelReporterCtx()
 	completed, out := runReporterBounded(func() {
-		c.reporter(ctx, req, pv)
-	}, c.reporterBudget)
+		c.reporter(reportCtx, req, pv)
+	}, c.reporterBudget, func(late reporterOutcome) {
+		// 超时放弃后才 panic 的上报后端（审计 P3-2 收口）：调用方已按
+		// reporter_timeout 放弃返回，reporter_panic 信号经本回调就地补记，
+		// 慢炸形态不再静默丢信号。日志自身可能炸 ⇒ 沿用隔离口径。
+		if late.panicked {
+			defer func() { _ = recover() }()
+			c.logIsolatedPanic(ctx, reporterPanicMessage, "reporter_panic", late.value, pv)
+		}
+	})
 	if out.panicked {
 		// 钩子自身 panic 的既有口径：隔离（panic 已在上报 goroutine 内被
 		// recover）+ 记 reporter_panic 日志、本次上报被丢弃，不影响原始
