@@ -1,5 +1,9 @@
 
 
+## [v0.30.1] — 2026-12-10
+
+- fix(chainmw): 上报预算 ctx 传播、构造期归一与慢炸 panic 信号保底（审计 P2-1/P3-1/P3-2 收口，#419）; feat(api-lifecycle): 接入清单与 --check-compat-doc + 口径书引用（#413/#414）; build(deps): x/crypto 0.60.0 收编（#417）
+
 ## [v0.30.0] — 2026-12-08
 
 - feat(ratelimit): 补 RateFunc↔KeyFunc 稳定性不变量与换桶抖动观测（#403）、主构造器 maxEntries 容量护栏入口（#404）与坏值 opt-in 拒绝逃生口（#405）; fix(chainmw): panic 上报钩子加时间预算防止拖住请求路径（#406）; chore(api-lifecycle): 接入 4 包 API 生命周期清单（#401）
