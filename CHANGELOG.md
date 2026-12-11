@@ -1,5 +1,11 @@
 
 
+## [v0.31.0] — 2026-12-12
+
+- feat(auth): BearerTokenAuth 补「验证后 ctx 改写」钩子——新增 WithAuthContextEnricher，Subject 注入后、c.Next 前改写 ctx（#424）
+
+关联问题单：middleware#424。
+
 ## [v0.30.1] — 2026-12-10
 
 - fix(chainmw): 上报预算 ctx 传播、构造期归一与慢炸 panic 信号保底（审计 P2-1/P3-1/P3-2 收口，#419）; feat(api-lifecycle): 接入清单与 --check-compat-doc + 口径书引用（#413/#414）; build(deps): x/crypto 0.60.0 收编（#417）
