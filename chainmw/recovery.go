@@ -241,6 +241,11 @@ func (c *recoveryConfig) logPanic(ctx context.Context, req any, pv *chain.PanicE
 //   - *async.PanicError：concurrency 统一载体（RunSafe*/FanIn/singleflight），
 //     额外携带 Task 标签。
 //
+// ⚠️ **分支顺序有约束**：async 分支必须排在 pkg 分支之前——concurrency v0.46.0
+// 起 *async.PanicError 可被 errors.As 判成 *pkgerrors.PanicError（跨载体单向
+// 互认，concurrency#470），pkg 分支在前会把 async 载体抢先适配掉、丢掉 Task
+// 标签（日志丢 task= 回显）。
+//
 // 后两者是**适配**（复制 Value/Stack 进 *chain.PanicError 供钩子消费，
 // Stack []byte → string）：返回给调用方的 err 本体不改、错误链不动，
 // 调用方 errors.As 照旧直达原载体。
@@ -257,13 +262,19 @@ func asPanicError(err error) (pe *chain.PanicError, task string) {
 	if errors.As(err, &chainPE) {
 		return chainPE, ""
 	}
-	var pkgPE *pkgerrors.PanicError
-	if errors.As(err, &pkgPE) {
-		return &chain.PanicError{Value: pkgPE.Value, Stack: string(pkgPE.Stack)}, ""
-	}
+	// ⚠️ **async 分支必须排在 pkg 分支之前**（concurrency v0.46.0 起）：
+	// *async.PanicError 新增了 As 方法，能被 errors.As 判成 *pkgerrors.PanicError
+	// （跨载体单向互认，concurrency#470）⇒ pkg 分支排在前面会把 async 载体
+	// 抢先吃掉，走不到带 Task 标签的适配分支 ⇒ 日志丢 task= 回显
+	// （回归见 TestRecoveryReportsAsyncPanicErrorReturnPath）。
+	// 反向不成立：pkg 载体没有指向 async 的 As ⇒ 纯 pkg 错误不会误入本分支。
 	var asyncPE *async.PanicError
 	if errors.As(err, &asyncPE) {
 		return &chain.PanicError{Value: asyncPE.Value, Stack: string(asyncPE.Stack)}, asyncPE.Task
+	}
+	var pkgPE *pkgerrors.PanicError
+	if errors.As(err, &pkgPE) {
+		return &chain.PanicError{Value: pkgPE.Value, Stack: string(pkgPE.Stack)}, ""
 	}
 	return nil, ""
 }
