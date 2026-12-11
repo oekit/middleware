@@ -235,6 +235,13 @@ type BearerTokenOptions struct {
 	// 修复已移除该默认);仅可在网关已剥离该头的内网场景经 WithAuthSubject-
 	// Extractor 显式注入提取逻辑(口径同 Subject 类型注释)。
 	SubjectExtractor SubjectExtractor
+
+	// ContextEnricher 验证通过后、c.Next 前的 ctx 改写钩子(#424):
+	// 宿主把「由已验证身份派生的作用域值」(租户隔离谓词、请求级配额主体、
+	// 审计主体投影)挂进下游 ctx。缺省 nil = 不改写(热路径只多一次 nil 判定)。
+	//
+	// 仅在「校验通过、Subject 已注入」的路径被调用(见 WithAuthContextEnricher)。
+	ContextEnricher func(ctx context.Context, subject Subject) context.Context
 }
 
 // BearerTokenOption 配置 BearerTokenAuth。
@@ -345,6 +352,43 @@ func WithAuthAuthorizer(a Authorizer) BearerTokenOption {
 func WithAuthSubjectExtractor(fn SubjectExtractor) BearerTokenOption {
 	return func(o *BearerTokenOptions) {
 		o.SubjectExtractor = fn
+	}
+}
+
+// WithAuthContextEnricher 注册「验证后 ctx 改写」钩子(#424)。
+//
+// 插桩位置:Subject 注入 context 之后、c.Next(ctx) 之前——钩子拿到的 ctx 已含
+// 刚注入的 Subject(可经 SubjectFrom 读回同一份),钩子返回的 ctx 即下游
+// middleware/handler/ORM 回调看到的 ctx。
+//
+// 用途:把「由已验证身份派生的作用域值」挂进下游 ctx——租户隔离谓词、请求级
+// 配额主体、审计主体投影这类值只有在验证通过之后才有意义,而本包的既有钩子
+// 都改不了 ctx:TokenVerifier 只出 Subject、SubjectExtractor 只出 Subject、
+// Authorizer 只做放行判定。宿主过去只有两条别扭的路:① 在 verifier 里双跑
+// 身份解析(同一凭据每请求验两次,查库型 verifier 翻倍);② 不采用本中间件、
+// 自持全量认证。本钩子把「校验」与「作用域派生」分成两段,各干一件事。
+//
+// 不传本选项时行为逐字节不变(ctx 不被改写,热路径只多一次 nil 判定)。
+//
+// 用法:
+//
+//	h.Use(mw.BearerTokenAuth(
+//	    mw.WithTokenVerifier(v),
+//	    mw.WithAuthContextEnricher(func(ctx context.Context, sub mw.Subject) context.Context {
+//	        return context.WithValue(ctx, tenantKey{}, sub.Claims["tenant"])
+//	    }),
+//	))
+//
+// 边界:
+//
+//   - 仅在「校验通过、Subject 已注入」的路径调用。Disabled(纯放行)与 Tolerant
+//     的匿名降级路径(无/坏凭据)不调用——那里没有 Subject 可派生;Tolerant
+//     校验成功路径照常调用(与缺省模式同一注入面,鉴权面仍照常 403)。
+//   - 钩子返回 nil ctx 视为契约破坏(Go 惯例 ctx 不可为 nil):不 panic(宿主
+//     钩子不该让请求崩),回落改写前的 ctx 并记一条 Warn 留信号(不静默)。
+func WithAuthContextEnricher(fn func(ctx context.Context, subject Subject) context.Context) BearerTokenOption {
+	return func(o *BearerTokenOptions) {
+		o.ContextEnricher = fn
 	}
 }
 
@@ -693,6 +737,22 @@ func BearerTokenAuth(opts ...BearerTokenOption) app.HandlerFunc {
 		// TrustedHeadersIdentity/SmartAuth 的双写出口同构），供下游 handler 读。
 		ctx = context.WithValue(ctx, verifiedSubjectCtxKey{}, sub)
 		c.Set(verifiedSubjectRequestKey, sub)
+
+		// 验证后 ctx 改写钩子（#424）：Subject 注入之后、c.Next 之前——
+		// 宿主把「身份派生的作用域值」（租户/配额主体/审计投影）挂进下游 ctx。
+		// 缺省 nil = 不改写（热路径只多一次 nil 判定，行为逐字节不变）。
+		if cfg.ContextEnricher != nil {
+			enriched := cfg.ContextEnricher(ctx, sub)
+			if enriched == nil {
+				// 宿主钩子返回 nil ctx = 契约破坏（Go 惯例 ctx 不可为 nil）：
+				// 不 panic（宿主钩子不该让请求崩），回落改写前的 ctx 并记一条
+				// Warn 留信号（不静默）。
+				authLog.CtxWarn(ctx, "auth context enricher returned nil context, keeping original context",
+					"path", path)
+			} else {
+				ctx = enriched
+			}
+		}
 
 		c.Next(ctx)
 	}
