@@ -20,7 +20,7 @@ go get github.com/oekit/middleware@v0.30.1
 
 | 包 | import 路径 | 做什么 |
 |---|---|---|
-| `mw`（模块根包） | `github.com/oekit/middleware` | `DefaultMiddleware` 一键标准栈：TraceID → Recovery → Response → AccessLog（零指标强制；`DisableResponseWrap` 响应自管形态、`AccessLogOptions` 透传落库 sink）；`MinimalMiddleware` 最小安全栈（TraceID → Recovery）；另有 Prometheus 指标/RateLimit/BearerTokenAuth/SmartAuth+SmartRBAC 双模式认证鉴权/I18n/Fail/Shedding 等；RateLimit 另支持按 key 动态配额（`WithRateLimitRateFunc` 逐请求解析每分钟配额与突发容量，配额变更即时生效） |
+| `mw`（模块根包） | `github.com/oekit/middleware` | `DefaultMiddleware` 一键标准栈：TraceID → Recovery → Response → AccessLog（零指标强制；`DisableResponseWrap` 响应自管形态、`AccessLogOptions` 透传落库 sink）；`MinimalMiddleware` 最小安全栈（TraceID → Recovery）；另有 Prometheus 指标/RateLimit/BearerTokenAuth（`WithAuthContextEnricher` 验证后 ctx 改写钩子）/SmartAuth+SmartRBAC 双模式认证鉴权/I18n/Fail/Shedding 等；RateLimit 另支持按 key 动态配额（`WithRateLimitRateFunc` 逐请求解析每分钟配额与突发容量，配额变更即时生效） |
 | `chainmw` | `github.com/oekit/middleware/chainmw` | transport 感知的框架无关中间件（core/chain 内核）：`AccessLog`/`Recovery`/`MetadataPropagate`——根包 mw 栈复用其内核（薄壳），kitex 经 ToKitex 桥接同步获得同等能力；Recovery 的 panic 上报钩子带时间预算（`WithRecoveryReporterBudget`，缺省 1s，#406） |
 | `contrib` | `github.com/oekit/middleware/contrib` | hertz-contrib 桥接：JWT/Sessions/Swagger/CSRF/pprof/Debug/Gzip/ETag/BasicAuth/ReverseProxy/Sentinel/Lark |
 | `hmw` | `github.com/oekit/middleware/hmw` | requestid/trace_id 注入 RequestContext 与标准 context |
@@ -82,6 +82,34 @@ c.Request.Header.Set("X-Auth-Timestamp", strconv.FormatInt(time.Now().Unix(), 10
 sig, err := mw.GatewaySign(trust, c) // 身份头已注入后调用
 c.Request.Header.Set("X-Auth-Signature", sig)
 ```
+
+### 认证后 ctx 改写钩子（#424）
+
+`BearerTokenAuth` 校验通过后，中间件把 `Subject` 注入 ctx（`mw.SubjectFrom` /
+`mw.SubjectFromRequestContext` 双写出口）就往下游放行——但既有钩子都**改不了
+ctx**：`WithTokenVerifier` 只出 Subject、`WithAuthSubjectExtractor` 只出 Subject、
+`WithAuthAuthorizer` 只做放行判定。
+
+`WithAuthContextEnricher` 补上这一段：**验证通过后、`c.Next` 之前**改写 ctx，
+宿主把「由已验证身份派生的作用域值」（租户隔离谓词、请求级配额主体、审计主体
+投影）挂进下游 ctx——不必再在 verifier 里双跑一遍身份解析（同一凭据每请求验
+两次），也不必自持全量认证：
+
+```go
+h.Use(mw.BearerTokenAuth(
+    mw.WithTokenVerifier(v),
+    mw.WithAuthContextEnricher(func(ctx context.Context, sub mw.Subject) context.Context {
+        // 钩子拿到的 ctx 已含刚注入的 Subject（mw.SubjectFrom(ctx) 可读回同一份）
+        return context.WithValue(ctx, tenantKey{}, sub.Claims["tenant"])
+    }),
+))
+```
+
+边界：**不传该选项时行为逐字节不变**（ctx 不被改写）；钩子只在「校验通过、
+Subject 已注入」时调用——`WithAuthDisabled` 纯放行与 `WithAuthTolerant` 的
+匿名降级路径（无/坏凭据）不调用（那里没有 Subject 可派生），Tolerant 校验
+成功路径照常调用。钩子返回 nil ctx 视为契约破坏：不 panic，回落改写前的 ctx
+并记一条 Warn 留信号。
 
 ### 限流：按 key 动态配额
 

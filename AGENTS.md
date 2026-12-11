@@ -62,3 +62,11 @@
 
 ## 本仓范围
 
+- **认证/鉴权（`mw` 根包）**：`BearerTokenAuth` / `SmartAuth` / `SmartRBAC`——凭证校验 →
+  Subject 注入 ctx（`SubjectFrom` / `SubjectFromRequestContext` 双写出口）→ 鉴权 → 放行。
+  宿主钩子面：`WithTokenVerifier`（动态校验）、`WithAuthSubjectExtractor`（静态模式取主体）、
+  `WithAuthAuthorizer`（放行判定）、`WithAuthContextEnricher`（**验证通过后、`c.Next` 前
+  改写 ctx**——把身份派生的租户/配额主体/审计投影挂进下游 ctx，#424）。
+  ⚠️ 钩子只在「校验通过、Subject 已注入」时调用（Disabled 纯放行与 Tolerant 匿名降级
+  路径不调用）；不传该选项时行为逐字节不变。
+
