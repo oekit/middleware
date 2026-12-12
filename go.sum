@@ -365,8 +365,8 @@ github.com/nxadm/tail v1.4.8/go.mod h1:+ncqLTQzXmGhMZNUePPaPqPvBxHAIsmXswZKocGu+
 github.com/nyaruka/phonenumbers v1.0.55/go.mod h1:sDaTZ/KPX5f8qyV9qN+hIm+4ZBARJrupC6LuhshJq1U=
 github.com/oekit/authx v0.19.1 h1:ad2Ngbyaq1/zpMtyy66otyHOSRkoSbHg4lIMdgMpKco=
 github.com/oekit/authx v0.19.1/go.mod h1:IrViIrD8ibL2epk5NGs3A7E79P9tcalWftDwM7cVIi0=
-github.com/oekit/concurrency v0.50.0 h1:dAqTqCFR21Z1UuhpI2ZAcZERPDuRY439Y02MKdol2so=
-github.com/oekit/concurrency v0.50.0/go.mod h1:BEOIgbO6mPEruWFZuBTnwegUAf81maMILfwQMbG7SSM=
+github.com/oekit/concurrency v0.51.0 h1:vwUtCrobOE482iIRe7rJD8HfpHVAPNrQZREkUmvlfU0=
+github.com/oekit/concurrency v0.51.0/go.mod h1:BEOIgbO6mPEruWFZuBTnwegUAf81maMILfwQMbG7SSM=
 github.com/oekit/core v0.23.1 h1:7HmAdB/YxP1hm9ba1KcdIla8YHyK5c571ujDjziTh/I=
 github.com/oekit/core v0.23.1/go.mod h1:nD/dfEkGpfOIqnFyTSGkfcQD2nZalUdME77gnvg4kWk=
 github.com/oekit/core/transport/hertzbridge v0.1.2 h1:9qo6NbG8ojKuu/U+p1gy5L61ia+dAGyJeNtPoj9r5aw=
