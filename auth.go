@@ -639,6 +639,12 @@ func renderVerifyError(ctx context.Context, c *app.RequestContext, path string, 
 //	// 可选认证（#356）：有 Bearer 就验、失败按匿名放行（公开内容加可选
 //	// 个性化/灰度期）；handler 侧以 SubjectFrom 的 ok 区分匿名与已认证
 //	h.Use(mw.BearerTokenAuth(mw.WithTokenVerifier(v), mw.WithAuthTolerant()))
+//
+// 钩子 panic 前提（TokenVerifier / Authorizer / ContextEnricher 三钩子同
+// 口径，#436 裁决=维持现状 + 单源披露）：三钩子的 panic **不在钩子内隔离**，
+// 直接向上传播，由栈序 Recovery 兜底渲染 500 统一错误体。宿主必须遵守栈序
+// 硬规则（README「Recovery 都是硬性要求」段）：Recovery 注册在本中间件之前；
+// 裸引擎（Hertz 缺省 PanicHandler=nil）下钩子 panic 会直接冲垮连接。
 func BearerTokenAuth(opts ...BearerTokenOption) app.HandlerFunc {
 	cfg := newBearerTokenOptions(opts...)
 
