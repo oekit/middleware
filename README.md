@@ -238,7 +238,7 @@ user := api.Group("/user", auth.Required(svc))           // JWT → userId
 user.POST("/history", charge.RateLimit(...), charge.GetHistory)
 ```
 
-无论哪种形态 **Recovery 都是硬性要求**：Hertz 无默认 PanicHandler，缺失则 panic 直接断连；
+无论哪种形态 **Recovery 都是硬性要求**：Hertz 无默认 PanicHandler，缺失则 panic 直接断连；`BearerTokenAuth` 的三个用户钩子（`TokenVerifier`/`Authorizer`/`ContextEnricher`）panic 同样依赖这条栈序兜底（不隔离，#436）；
 `RecoveryMiddleware(WithRecoveryErrorHandler(...))` 可换成你自己的 500 响应体。
 
 ### panic 上报钩子时间预算（#406）
