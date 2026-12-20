@@ -19,6 +19,13 @@ import (
 // rateLimitLog 带 component 属性的 scoped logger（平台契约 §3）。
 var rateLimitLog = logx.Delegating("middleware-ratelimit")
 
+// defaultRateLimitMaxEntries 是 MaxEntries 未显式设置时构造期回填的护栏缺省
+// （#453）：自定义 KeyFunc 被刷时限流表无上限增长直到 TTL 清扫——清扫持全表
+// 独占写锁遍历，大表下周期性卡全部 key 的快路径，护栏缺省收紧后该事故面有了
+// 缺省底线。10 万 key 远超按 IP 分桶的稳态规模，又足以覆盖大 key 面业务；
+// 显式 0 = 不限的逃生口保留（事故面自担，见 RateLimitOptions.MaxEntries）。
+const defaultRateLimitMaxEntries = 100000
+
 // RateLimitOptions 是限流中间件的配置。
 type RateLimitOptions struct {
 	// Rate 每秒允许的请求数。必填。
@@ -35,18 +42,27 @@ type RateLimitOptions struct {
 	// 内部 KeyedLimiter 会以 TTL/2 为间隔自动清理过期 limiter。
 	LimiterTTL time.Duration
 
-	// MaxEntries 限流表容量护栏上限（#404）：0 = 不限（缺省，与既有行为一致）；
-	// n > 0 时表满后**未登记的 key** 被护栏拒绝（429），已登记 key 不受影响
-	// （换桶热更不被卡）。
+	// MaxEntries 限流表容量护栏上限（#404）：未显式设置时构造期回填护栏缺省
+	// 100000（defaultRateLimitMaxEntries，#453）；显式 0 = 不限（逃生口保留
+	// ——表无上限增长与清扫全表写锁的事故面自担）；n > 0 时表满后**未登记的
+	// key** 被护栏拒绝（429），已登记 key 不受影响（换桶热更不被卡）。
 	//
 	// 为什么需要：自定义 KeyFunc（如从 header 取 API key）被刷时，限流表无上限
 	// 增长直到 TTL 清扫——清扫持全表独占写锁遍历，大表下周期性卡全部 key 的
 	// 快路径；且护栏拒绝与「配额耗尽」对外都是 429，无任何区分信号。
 	//
+	// 护栏上限来自回填缺省（未显式设置）时，首次触达护栏会记一条**一次性**的
+	// WARN（点名逃生口：显式设置 WithRateLimitMaxEntries 调参、或传 0 关护栏）；
+	// 显式配置的护栏不打该条（逐请求的 over capacity 告警已覆盖）。
+	//
 	// ⚠️ 仅主构造器 RateLimitMiddleware 生效（本字段由该构造器透传给 keyed 的
 	// WithMaxEntries）；RateLimitMiddlewareWithLimiter 用的是调用方自建的
 	// keyed，容量护栏由调用方在自建时自行配置。
 	MaxEntries int
+
+	// maxEntriesSet 内部位：MaxEntries 是否被显式设置——区分「未设置」与
+	// 「显式 0」，未设置才回填护栏缺省，显式 0（不限）原样保留（#453）。
+	maxEntriesSet bool
 
 	// InvalidRateAction 决定 RateFunc 返回非法配额时的处置动作（#405）。
 	// 缺省 RateLimitInvalidRatePanic（当场 panic，fail-fast，行为与本选项
@@ -146,22 +162,24 @@ func WithLimiterTTL(ttl time.Duration) RateLimitOption {
 
 // WithRateLimitMaxEntries 设置限流表容量护栏上限（#404）。
 //
-// n = 0（缺省）= 不限：限流表随 key 数无上限增长，直到 LimiterTTL 清扫——
-// 自定义 KeyFunc（如从 header 取 API key）被刷时，表会一路涨到清扫窗口上限
-// （缺省 10 分钟），且清扫持全表独占写锁遍历，大表下周期性卡全部 key 的
-// 快路径。
+// 未调用本选项 ⇒ 构造期回填护栏缺省 100000（#453）：自定义 KeyFunc（如从
+// header 取 API key）被刷时，限流表不再无上限增长——表满后**未登记的 key**
+// 被护栏拒绝（429），已登记 key 不受影响（换桶热更不被卡——护栏只挡新 key）。
+// 护栏拒绝与「配额耗尽」对外都是 429，故中间件会额外记一条 Warn 日志
+// （component=middleware-ratelimit，"ratelimit over capacity guard rejected
+// new key"）并带上 OverCapHits 计数，让运维能区分「表满」与「配额打满」；
+// 缺省护栏首次触达还会多记一条**一次性**的 WARN，点名逃生口（见下）。
 //
-// n > 0：表满后**未登记的 key** 被护栏拒绝（429），已登记 key 不受影响
-// （换桶热更不被卡——护栏只挡新 key）。护栏拒绝与「配额耗尽」对外都是 429，
-// 故中间件会额外记一条 Warn 日志（component=middleware-ratelimit，
-// "ratelimit over capacity guard rejected new key"）并带上 OverCapHits 计数，
-// 让运维能区分「表满」与「配额打满」。
+// 显式传值：
+//   - n > 0：护栏上限取 n；
+//   - n = 0：不限（逃生口保留，#453）——表随 key 数无上限增长直到 LimiterTTL
+//     清扫，清扫持全表独占写锁遍历、大表下周期性卡全部 key 的快路径，该事故
+//     面自担；显式 0 不触发缺省护栏的首触 WARN（护栏是你自己关的）。
+//   - n < 0：构造期 panic（fail-fast，与本仓构造期口径一致）。
 //
 // ⚠️ 仅主构造器 RateLimitMiddleware 生效（本选项的容量护栏由该构造器透传
 // 给 keyed 的 WithMaxEntries）；RateLimitMiddlewareWithLimiter 用的是调用方
 // 自建的 keyed，容量护栏请在自建时用 ratelimit.WithMaxEntries 配置。
-//
-// ⚠️ 构造期非法值（n < 0）直接 panic（fail-fast，与本仓构造期口径一致）。
 //
 // 用法:
 //
@@ -172,6 +190,7 @@ func WithLimiterTTL(ttl time.Duration) RateLimitOption {
 func WithRateLimitMaxEntries(n int) RateLimitOption {
 	return func(o *RateLimitOptions) {
 		o.MaxEntries = n
+		o.maxEntriesSet = true
 	}
 }
 
@@ -223,6 +242,10 @@ func WithRateLimitInvalidRateAction(action RateLimitInvalidRateAction) RateLimit
 // WithAccessLogSkipPaths 同口径，精确路径即字面匹配）。命中的请求整请求
 // 绕过限流：不占配额、不写限流响应头，探活/监控路径不会被业务流量的
 // 429 误伤。
+//
+// 命名双轨说明：本选项与 WithAccessLogSkipPaths 是同一豁免语义在两个中间件
+// 上的各自命名（各持前缀、清单互不共享）——两处要各自配置，改一处不影响
+// 另一处。
 //
 // ⚠️ 显式传即**完全覆盖** InfraPaths 缺省（#137）：不在显式清单内的路径
 // 照常限流——需要额外豁免业务路径又想保留探活豁免时，把 mw.InfraPaths()
@@ -358,6 +381,13 @@ func newRateLimitOptions(opts ...RateLimitOption) *RateLimitOptions {
 	if err := pathx.ValidateGlob(cfg.SkipPaths...); err != nil {
 		panic(fmt.Sprintf("mw.RateLimitMiddleware: %v", err))
 	}
+	// 容量护栏缺省回填（#453）：未显式设置 ⇒ 回填护栏缺省（防自定义 KeyFunc
+	// 被刷时限流表无上限增长 + 清扫全表写锁周期性卡快路径）；显式设置原样保留
+	// ——含显式 0 = 不限的逃生口（maxEntriesSet 区分「未设置」与「显式 0」）。
+	// 负值 panic 判定在回填之后，只作用于显式值（回填值恒为正常数）。
+	if !cfg.maxEntriesSet {
+		cfg.MaxEntries = defaultRateLimitMaxEntries
+	}
 	// 容量护栏上限的构造期 fail-fast（#404）：负值是误配，构造期炸响。
 	if cfg.MaxEntries < 0 {
 		panic(fmt.Sprintf("mw.RateLimitMiddleware: max entries must be >= 0, got %d", cfg.MaxEntries))
@@ -398,7 +428,8 @@ func newRateLimitOptions(opts ...RateLimitOption) *RateLimitOptions {
 //     X-RateLimit-Reset，数字读自 TokenBucket 的剩余配额出口）
 //   - WithRateLimitOnReject — 拒绝时的自定义响应钩子（统一错误体）
 //   - WithRateLimitMaxEntries — 限流表容量护栏（#404，防自定义 KeyFunc 被刷
-//     导致表无限涨；表满 ⇒ 未登记 key 被拒（429）+ over capacity 告警）
+//     导致表无限涨；表满 ⇒ 未登记 key 被拒（429）+ over capacity 告警）；
+//     未显式设置时缺省回填 100000（#453），显式 0 = 不限（逃生口保留）
 //
 // 使用方式：
 //
@@ -415,8 +446,9 @@ func RateLimitMiddleware(opts ...RateLimitOption) app.HandlerFunc {
 		panic("mw.RateLimitMiddleware: rate/burst not configured, call WithRateLimit(rate, burst) first")
 	}
 
-	// 容量护栏（#404）：maxEntries 透传给 keyed 的 WithMaxEntries（0 = 不限，
-	// 与既有行为一致）。NewKeyedLimiterOf + WithIdleTTL 与旧的
+	// 容量护栏（#404/#453）：maxEntries 透传给 keyed 的 WithMaxEntries——未
+	// 显式设置时已是构造期回填的护栏缺省 100000，显式 0 = 不限（逃生口保留）。
+	// NewKeyedLimiterOf + WithIdleTTL 与旧的
 	// NewKeyedLimiter(factory, ttl) 完全等价，只多挂一个护栏选项。
 	keyed := ratelimit.NewKeyedLimiterOf[string](func() ratelimit.Limiter {
 		// 动态模式下本工厂只作占位：真正生效的桶由
@@ -433,7 +465,9 @@ func RateLimitMiddleware(opts ...RateLimitOption) app.HandlerFunc {
 		ratelimit.WithMaxEntries[string](cfg.MaxEntries),
 	)
 
-	return newRateLimitHandler(keyed, cfg)
+	// 缺省护栏首触告警只在主构造器且护栏来自回填缺省时激活（#453）：显式
+	// 配置的护栏是调用方自己定的，逐请求 over capacity 告警已覆盖。
+	return newRateLimitHandler(keyed, cfg, !cfg.maxEntriesSet)
 }
 
 // RateLimitMiddlewareWithLimiter 与 RateLimitMiddleware 相同，但接受调用方
@@ -461,7 +495,9 @@ func RateLimitMiddlewareWithLimiter(keyed *ratelimit.KeyedLimiter, opts ...RateL
 		panic("mw.RateLimitMiddlewareWithLimiter: keyed limiter must not be nil")
 	}
 	cfg := newRateLimitOptions(opts...)
-	return newRateLimitHandler(keyed, cfg)
+	// 缺省护栏首触告警恒不激活（#453）：护栏属调用方自建的 keyed，配置面在
+	// 调用方（本仓无从判断其上限是缺省还是显式），告警只能由配置方自记。
+	return newRateLimitHandler(keyed, cfg, false)
 }
 
 // 限流响应头（WithRateLimitHeaders 打开后输出；名称对齐业界惯例）。
@@ -482,9 +518,17 @@ type tokensPeeker interface {
 //
 // 两条路径互斥：RateFunc 为 nil ⇒ 固定配额（既有行为，逐字不变）；非 nil ⇒
 // 动态配额（#396，按 key 动态配额）。
-func newRateLimitHandler(keyed *ratelimit.KeyedLimiter, cfg *RateLimitOptions) app.HandlerFunc {
+//
+// defaultGuardActive 是「护栏上限来自回填缺省」的激活位（#453，仅主构造器
+// 且未显式设置 MaxEntries 时为 true）：true 时首次触达护栏会记一条一次性的
+// WARN（见 noticeDefaultMaxEntriesOnce）。
+func newRateLimitHandler(keyed *ratelimit.KeyedLimiter, cfg *RateLimitOptions, defaultGuardActive bool) app.HandlerFunc {
+	// defaultGuardNoticed 缺省护栏首触告警的一次性标志（#453，限频口径同
+	// 动态路径的 invalidQuotaLogged）：护栏逐请求拒绝，逐条告警会把观测面
+	// 本身变成故障放大器，同一实例只记首次。
+	var defaultGuardNoticed atomic.Bool
 	if cfg.RateFunc != nil {
-		return newDynamicRateLimitHandler(keyed, cfg)
+		return newDynamicRateLimitHandler(keyed, cfg, defaultGuardActive, &defaultGuardNoticed)
 	}
 	return func(ctx context.Context, c *app.RequestContext) {
 		// 白名单路径整请求绕过限流：不占配额、不写限流响应头。
@@ -508,6 +552,7 @@ func newRateLimitHandler(keyed *ratelimit.KeyedLimiter, cfg *RateLimitOptions) a
 				"key", key,
 				"over_cap_hits", keyed.OverCapHits(),
 				"retry_after", wait.String())
+			noticeDefaultMaxEntriesOnce(ctx, defaultGuardActive, &defaultGuardNoticed, keyed)
 		}
 		if ok {
 			if cfg.Headers {
@@ -541,7 +586,7 @@ func newRateLimitHandler(keyed *ratelimit.KeyedLimiter, cfg *RateLimitOptions) a
 //
 // 换桶语义：速率元数据（token）不变 ⇒ 复用旧桶、保留余量；变了 ⇒ 换桶、
 // 不保留旧桶余量——与 concurrency 速率热更同款。
-func newDynamicRateLimitHandler(keyed *ratelimit.KeyedLimiter, cfg *RateLimitOptions) app.HandlerFunc {
+func newDynamicRateLimitHandler(keyed *ratelimit.KeyedLimiter, cfg *RateLimitOptions, defaultGuardActive bool, defaultGuardNoticed *atomic.Bool) app.HandlerFunc {
 	// tierTracker is the per-instance tier thrash observer.
 	tierTracker := newRateTierTracker()
 	// invalidQuotaLogged 是非法配额错误日志的限频标志（#405）：同一实例只记
@@ -619,6 +664,7 @@ func newDynamicRateLimitHandler(keyed *ratelimit.KeyedLimiter, cfg *RateLimitOpt
 				"key", key,
 				"over_cap_hits", keyed.OverCapHits(),
 				"retry_after", wait.String())
+			noticeDefaultMaxEntriesOnce(ctx, defaultGuardActive, defaultGuardNoticed, keyed)
 		}
 		if cfg.Headers {
 			setRateLimitRejectHeaders(c, wait)
@@ -630,6 +676,27 @@ func newDynamicRateLimitHandler(keyed *ratelimit.KeyedLimiter, cfg *RateLimitOpt
 		}
 		ErrorResp(c, 429, "too many requests")
 	}
+}
+
+// noticeDefaultMaxEntriesOnce 缺省护栏首触告警（#453，同一实例只记一次）：
+// 护栏上限来自构造期回填缺省（defaultGuardActive，即调用方未显式设置
+// MaxEntries）且本次请求触发了容量护栏时，记一条一次性的 WARN——点名这是
+// 缺省护栏在生效、以及逃生口在哪（显式 WithRateLimitMaxEntries 调参、或传 0
+// 关护栏）。缺省收紧（0=不限 → 100000）对存量消费方是静默的行为变化，护栏
+// 真触达时必须有可归因的信号，否则「429 突然多了一批生面孔 key」无从反推是
+// 缺省护栏而非配额打满。
+//
+// 限频口径对齐 #405 的 invalidQuotaLogged：护栏逐请求拒绝，逐条告警会把观测
+// 面本身变成故障放大器，只记首次；后续触达仍有逐请求的 over capacity 告警
+// 与 OverCapHits 计数可查。显式配置的护栏不打本条（护栏是调用方自己定的）。
+func noticeDefaultMaxEntriesOnce(ctx context.Context, active bool, noticed *atomic.Bool, keyed *ratelimit.KeyedLimiter) {
+	if !active || !noticed.CompareAndSwap(false, true) {
+		return
+	}
+	rateLimitLog.CtxWarn(ctx, "ratelimit max entries default guard triggered (cap not explicitly configured)",
+		"cap", defaultRateLimitMaxEntries,
+		"over_cap_hits", keyed.OverCapHits(),
+		"hint", "set WithRateLimitMaxEntries to tune the cap, or pass 0 to disable the guard (unlimited, self-owned)")
 }
 
 // resolveRateQuota 校验并归一动态配额解析结果（perMin 每分钟请求数、burst

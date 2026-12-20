@@ -158,6 +158,10 @@ type AccessLogOption func(*AccessLogOptions)
 
 // WithAccessLogSkipPaths 设置不需要记录日志的路径列表（glob 模式）。
 //
+// 命名双轨说明：本选项与 WithRateLimitSkipPaths 是同一豁免语义在两个中间件
+// 上的各自命名（各持前缀、清单互不共享）——两处要各自配置，改一处不影响
+// 另一处。
+//
 // 匹配走 pathx.MatchesPath（filepath.Match 语义 + "/**" 目录前缀分支）：
 // `*` 是**单段**通配符，不跨 "/"——"/internal/*" 只命中 "/internal/inspect"
 // 这类直接子路径，不命中 "/internal/db/query"、"/internal/webhook/<token>"
