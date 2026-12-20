@@ -23,10 +23,10 @@ require (
 	github.com/oekit/authx v0.20.0
 	github.com/oekit/concurrency v0.51.0
 	github.com/oekit/core/transport/hertzbridge v0.1.2
-	github.com/oekit/logx v0.15.1
-	github.com/oekit/metrics v0.4.4
+	github.com/oekit/logx v0.16.0
+	github.com/oekit/metrics v0.5.0
 	github.com/oekit/registry v0.11.5
-	github.com/oekit/tracing v0.7.0
+	github.com/oekit/tracing v0.8.0
 	github.com/prometheus/client_golang v1.25.0
 	github.com/swaggo/http-swagger v1.3.4
 	golang.org/x/crypto v0.62.0
