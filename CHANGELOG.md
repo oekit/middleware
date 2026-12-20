@@ -1,5 +1,9 @@
 
 
+## [v0.32.0] — 2026-12-20
+
+- fix(ratelimit): MaxEntries 缺省回填护栏 100000 + 缺省护栏首触一次告警（#453）；fix(response): 空前缀回历史语义「匹配一切」+ 构造期 WARN（#126）；fix(contrib): WithIgnoreQueryOrder 归一化改字节级双射，编码 value/path 不再塌缩缓存键（#125）；fix(pprof): WithDebugPrefix 推导 fgprof 兄弟前缀同步隐藏 + 新增 WithDebugFgprofPrefix（#124）；fix(chainmw): Recovery 补下游以 *PanicError 形式返回的日志与上报路径（#123）；fix(csrf): Secret 空串构造期 fail-fast（#122）；fix(contrib/jwt): 签发与验签同源，密钥轮换后自签 token 不再被自家 401；fix(ratelimit): plainLimiter 跟版 concurrency Reserve 双返回签名；chore(deps): 三方依赖全量升级
+
 ## [v0.31.0] — 2026-12-12
 
 - feat(auth): BearerTokenAuth 补「验证后 ctx 改写」钩子——新增 WithAuthContextEnricher，Subject 注入后、c.Next 前改写 ctx（#424）
