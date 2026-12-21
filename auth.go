@@ -254,12 +254,6 @@ func WithBearerToken(token string) BearerTokenOption {
 	}
 }
 
-// WithStaticToken 是 WithBearerToken 的别名：静态预共享 token 形态的
-// 直白命名。两者等价，任选其一；与 WithTokenVerifier 互斥。
-func WithStaticToken(token string) BearerTokenOption {
-	return WithBearerToken(token)
-}
-
 // WithTokenVerifier 注入动态凭证校验（#293），替代静态 WithBearerToken。
 // verifier 返回的 Subject 即认证主体，校验通过后注入 context，下游用
 // SubjectFrom / SubjectFromRequestContext 读取。
@@ -270,11 +264,6 @@ func WithTokenVerifier(v TokenVerifier) BearerTokenOption {
 	return func(o *BearerTokenOptions) {
 		o.Verifier = v
 	}
-}
-
-// WithVerifier 是 WithTokenVerifier 的简短别名。
-func WithVerifier(v TokenVerifier) BearerTokenOption {
-	return WithTokenVerifier(v)
 }
 
 // WithAuthDisabled 显式关闭认证：中间件直通，不再要求 Token。
@@ -576,8 +565,8 @@ func renderVerifyError(ctx context.Context, c *app.RequestContext, path string, 
 //
 // 构造期校验（fail-fast，#97）:
 //
-//	静态 Token（WithBearerToken/WithStaticToken）与动态 verifier
-//	（WithTokenVerifier/WithVerifier）必须**恰好配置一个**：
+//	静态 Token（WithBearerToken）与动态 verifier（WithTokenVerifier）
+//	必须**恰好配置一个**：
 //	  - 都缺 → panic（「未配置」与「明确不要认证」必须可区分）；
 //	  - 都配 → panic（凭证校验单源，避免两套口径分叉）；
 //	  - WithAuthDisabled 显式关闭优先，等价于不注册本中间件；
@@ -655,7 +644,7 @@ func BearerTokenAuth(opts ...BearerTokenOption) app.HandlerFunc {
 		return func(ctx context.Context, c *app.RequestContext) { c.Next(ctx) }
 	}
 	if cfg.Token != "" && cfg.Verifier != nil {
-		panic("mw.BearerTokenAuth: WithBearerToken/WithStaticToken and WithTokenVerifier are mutually exclusive, configure exactly one credential source")
+		panic("mw.BearerTokenAuth: WithBearerToken and WithTokenVerifier are mutually exclusive, configure exactly one credential source")
 	}
 	if cfg.Token == "" && cfg.Verifier == nil {
 		panic("mw.BearerTokenAuth: credential verifier not configured, call WithBearerToken(token) or WithTokenVerifier(v) first (or WithAuthDisabled() to explicitly disable auth)")

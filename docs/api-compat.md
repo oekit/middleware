@@ -47,7 +47,7 @@ breaking = 改已有导出符号的签名 / 改可观测语义 / 改默认值 / 
 
 | 包 | 级别 | since | 本仓承诺 |
 |---|---|---|---|
-| `.`（包名 `mw`） | Stable | v0.29.0 | Hertz 标准中间件栈根包：同一 minor 线内只 additive |
+| `.`（包名 `mw`） | Stable | v0.33.0 | Hertz 标准中间件栈根包：同一 minor 线内只 additive |
 | `hmw` | Stable | v0.21.0 | trace_id Hertz 中间件：同一 minor 线内只 additive |
 | `chainmw` | Experimental | v0.7.0 | 不承诺兼容，升级风险自负 |
 | `contrib` | Experimental | v0.25.0 | hertz-contrib 桥接层，不承诺兼容 |
@@ -68,8 +68,14 @@ Go import（BOM 元数据字符串不算 import）；「仓数 + import 文件�
 - **根包 `.`**：1 个消费仓 / 6 个 import 文件（生产 4 + 测试 2，均 `oekit/hertz`）。
   v0.23.0–v0.27.2 全为修复或 additive；v0.28.0 的 R6 安全修复改了角色头多值
   fail-closed、默认栈顺序、401 语义等可观测语义（按本文件定义属 breaking 面），
-  v0.29.0 仅新增 `WithRateLimitRateFunc` / `RateLimitReject`（additive）。⇒ 承诺
-  自 **v0.29.0**（最后行为变更的下一发布版）起算，不追溯 v0.28.0 之前的未承诺期。
+  v0.29.0 仅新增 `WithRateLimitRateFunc` / `RateLimitReject`（additive）。
+  v0.33.0 BREAKING 兼容清理：SmartRBAC 删除裸 `Authorized` 头兼容档
+  （`WithTrustAuthorizedHeader`/`WithSmartRBACAuthorizedHeader` 及对应选项
+  字段）、`GatewayTrust.TrustLoopback` 由 `*bool`（nil=可信）改 `bool`（零值
+  fail-closed）、删除 `SkipResponseWrap` 次级响应头 `X-Oekit-No-Wrap` 兼容
+  层（仅保留 RequestContext kv 标记）、删除 `WithStaticToken`/`WithVerifier`
+  选项别名、删除 `fail.go` 包级 `notFoundChecker` 全局变量。⇒ 承诺自
+  **v0.33.0** 起算。
 - **hmw**：1 个消费仓 / 1 个 import 文件（生产 1 + 测试 0，`oekit/hertz/versionh`）。
   v0.20.1 改了 trace_id 生成格式（8hex-3hex → 12 位纯 hex，可观测语义变更）；
   此后无破坏，v0.27.1 仅新增 `MiddlewareWith` 选项面（additive）。⇒ 承诺自

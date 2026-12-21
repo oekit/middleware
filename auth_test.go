@@ -430,24 +430,6 @@ func TestBearerTokenAuth_VerifierRequired(t *testing.T) {
 	_ = BearerTokenAuth(WithTokenVerifier(nil))
 }
 
-// TestBearerTokenAuth_StaticTokenAlias WithStaticToken 与 WithBearerToken
-// 等价：静态 token 默认行为保持兼容。
-func TestBearerTokenAuth_StaticTokenAlias(t *testing.T) {
-	h := BearerTokenAuth(WithStaticToken("secret"))
-
-	c := app.NewContext(128)
-	c.Request.SetRequestURI("/test")
-	c.Request.Header.Set("Authorization", "Bearer secret")
-	h(context.Background(), c)
-	assert.DeepEqual(t, consts.StatusOK, c.Response.StatusCode())
-
-	c2 := app.NewContext(128)
-	c2.Request.SetRequestURI("/test")
-	c2.Request.Header.Set("Authorization", "Bearer wrong")
-	h(context.Background(), c2)
-	assert.DeepEqual(t, consts.StatusUnauthorized, c2.Response.StatusCode())
-}
-
 // TestBearerTokenAuth_Verifier_AllowInjectsSubject 自定义 verifier 命中：
 // Verify 收到切出的 token 与请求上下文；返回的 Subject 作为唯一主体传给
 // Authorizer，并注入 ctx / RequestContext 供下游读取。
@@ -577,7 +559,7 @@ func TestBearerTokenAuth_Verifier_NotCalledOnMalformedHeader(t *testing.T) {
 			if tt.header != "" {
 				c.Request.Header.Set("Authorization", tt.header)
 			}
-			runBearerAuth(t, c, WithVerifier(v))
+			runBearerAuth(t, c, WithTokenVerifier(v))
 			assert.DeepEqual(t, consts.StatusUnauthorized, c.Response.StatusCode())
 			if got := v.calls(); got != 0 {
 				t.Errorf("verifier called = %d on malformed header, want 0", got)
@@ -615,7 +597,7 @@ func TestBearerTokenAuth_Verifier_IgnoresSubjectExtractor(t *testing.T) {
 // 自定义 SubjectExtractor 的结果对下游可见，Method/Path 以请求为准。
 func TestBearerTokenAuth_StaticInjectsSubject(t *testing.T) {
 	h, probe := newBearerAuthEngine(t,
-		WithStaticToken("secret"),
+		WithBearerToken("secret"),
 		WithAuthSubjectExtractor(func(c *app.RequestContext) Subject {
 			return Subject{
 				UserID: "static-user",
@@ -650,7 +632,7 @@ func TestBearerTokenAuth_StaticInjectsSubject(t *testing.T) {
 // TestBearerTokenAuth_VerifierFunc TokenVerifierFunc 闭包适配器可直接用。
 func TestBearerTokenAuth_VerifierFunc(t *testing.T) {
 	c := buildCtx("dynamic-token")
-	runBearerAuth(t, c, WithVerifier(TokenVerifierFunc(
+	runBearerAuth(t, c, WithTokenVerifier(TokenVerifierFunc(
 		func(_ context.Context, _ *app.RequestContext, token string) (Subject, error) {
 			if token != "dynamic-token" {
 				return Subject{}, ErrInvalidToken
