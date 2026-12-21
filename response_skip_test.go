@@ -132,9 +132,10 @@ func TestResponseMiddleware_SkipPathsAndPrefixesCombined(t *testing.T) {
 	}
 }
 
-// TestSkipResponseWrap_HeaderCleanup 包装豁免后兼容响应头必须被删除，
-// 外部观察者在响应上看不到内部标记头。
-func TestSkipResponseWrap_HeaderCleanup(t *testing.T) {
+// TestSkipResponseWrap_WritesNoMarkerHeader 包装豁免只置 RequestContext kv
+// 标记（单一机制），不写任何响应头；次级兼容头 X-Oekit-No-Wrap 已移除，
+// 外部观察者看不到内部标记。
+func TestSkipResponseWrap_WritesNoMarkerHeader(t *testing.T) {
 	h := route.NewEngine(config.NewOptions([]config.Option{}))
 	h.Use(ResponseMiddleware())
 	h.GET("/esc", func(ctx context.Context, c *app.RequestContext) {
@@ -144,8 +145,8 @@ func TestSkipResponseWrap_HeaderCleanup(t *testing.T) {
 
 	r := ut.PerformRequest(h, http.MethodGet, "/esc", nil).Result()
 	assertNoWrap(t, r.Body(), `"escaped"`)
-	if got := r.Header.Get(skipResponseWrapHeader); got != "" {
-		t.Errorf("internal marker header %s leaked to response: %q", skipResponseWrapHeader, got)
+	if got := r.Header.Get("X-Oekit-No-Wrap"); got != "" {
+		t.Errorf("internal marker header X-Oekit-No-Wrap leaked to response: %q", got)
 	}
 }
 
@@ -166,21 +167,19 @@ func TestSkipResponseWrap_LegacyHeaderRemoved(t *testing.T) {
 	assertWrapped(t, r.Body())
 }
 
-// TestSkipResponseWrap_NewHeaderOnly 次级机制：handler 只写新兼容头
-// X-Oekit-No-Wrap（不调 SkipResponseWrap / 不置 kv）时同样跳过包壳并清理头。
-func TestSkipResponseWrap_NewHeaderOnly(t *testing.T) {
+// TestSkipResponseWrap_CompatHeaderIgnored BREAKING：次级兼容头
+// X-Oekit-No-Wrap 已移除——handler 只写该头（不调 SkipResponseWrap / 不置
+// kv）时不再跳过包壳，行为退化为正常包装。
+func TestSkipResponseWrap_CompatHeaderIgnored(t *testing.T) {
 	h := route.NewEngine(config.NewOptions([]config.Option{}))
 	h.Use(ResponseMiddleware())
 	h.GET("/hdr", func(ctx context.Context, c *app.RequestContext) {
-		c.Response.Header.Set(skipResponseWrapHeader, "1")
+		c.Response.Header.Set("X-Oekit-No-Wrap", "1")
 		c.JSON(200, map[string]any{"hdr": true})
 	})
 
 	r := ut.PerformRequest(h, http.MethodGet, "/hdr", nil).Result()
-	assertNoWrap(t, r.Body(), `"hdr"`)
-	if got := r.Header.Get(skipResponseWrapHeader); got != "" {
-		t.Errorf("new marker header should be cleaned, got %q", got)
-	}
+	assertWrapped(t, r.Body())
 }
 
 // TestResponseMiddleware_Skip_KeepsHandlerBody 跳过路径下 handler 响应体

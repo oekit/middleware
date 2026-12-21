@@ -66,10 +66,10 @@ h.Use(mw.SmartAuth(
     func(ctx context.Context, token string) (mw.Subject, error) { // 本地 JWT 校验缝
         return kitxToSubject(ctx, token) // 与 kitx/jwt Parse 同形收窄，包一层即得
     },
-    &mw.GatewayTrust{Secret: secret}, // 网关信任头立证（回环/TrustedSources 或签名；回环豁免可 TrustLoopback=false 关闭）
+    &mw.GatewayTrust{Secret: secret}, // 网关信任头立证（TrustedSources 或签名；回环缺省不信任，需 TrustLoopback: true 显式开启豁免）
     mw.WithSmartAuthSkipPaths("/healthz"),
 ))
-h.Use(mw.SmartRBAC(localRBAC)) // X-Auth-Authorized=1 网关已鉴权跳过，否则本地 RBAC 兜底
+h.Use(mw.SmartRBAC(localRBAC)) // 只认 SmartAuth 写入 ctx 的立证标记（裸 X-Auth-Authorized 不跳过），否则本地 RBAC 兜底
 
 // handler 侧零样板读身份（网关/本地两模式同一读取口）：
 claims, ok := mw.ClaimsFrom(ctx) // TrustedClaims（与 TrustedHeadersIdentity 同源）

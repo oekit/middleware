@@ -13,7 +13,8 @@
 //   - chainmw 子包 — transport 感知的框架无关中间件内核（github.com/oekit/middleware/chainmw；
 //     AccessLog/Recovery/MetadataPropagate——本包 Recovery/AccessLog 为其薄壳，kitex 桥接复用同一份实现）
 //   - ResponseMiddleware — 统一 JSON 响应格式 {code, data, message, trace_id}
-//     （支持 WithSkipPaths / WithSkipPrefixes 声明式跳过 + SkipResponseWrap handler 级逃生舱）
+//     （支持 WithSkipPaths / WithSkipPrefixes 声明式跳过 + SkipResponseWrap handler 级逃生舱；
+//     逃生舱仅置 RequestContext kv 标记，不落响应头）
 //   - hmw.Middleware — trace_id 生成/透传（hmw 子包，路径 github.com/oekit/middleware/hmw）
 //   - AccessLogMiddleware — 请求访问日志（method, path, status, latency, ip；
 //     WithAccessLogSink 同一份记录旁路落库/上报，sink 故障隔离不影响主链路；
@@ -45,9 +46,11 @@
 //     免手搓桥接；ErrInvalidToken/ErrForbidden 为 identity 哨兵同值别名
 //     （errors.Is 双向命中，401/403 分型零翻译）
 //   - SmartAuth / SmartRBAC — 双模式认证/鉴权（#169）：网关信任头立证
-//     （VerifyGatewayTrust——HMAC-SHA256 规范串 + 时间窗 + 剥头防伪造）vs
-//     本地 JWT/RBAC 兜底（JWTParseFunc 校验缝，与 kitx/jwt 同形），两模式可
-//     切换/组合；成功路径 Subject 注入 TrustedClaims（ClaimsFrom 同源读取）
+//     （VerifyGatewayTrust——HMAC-SHA256 规范串 + 时间窗 + 剥头防伪造；回环
+//     缺省不信任，需 TrustLoopback: true 显式开启豁免）vs 本地 JWT/RBAC 兜底
+//     （JWTParseFunc 校验缝，与 kitx/jwt 同形），两模式可切换/组合；成功路径
+//     Subject 注入 TrustedClaims（ClaimsFrom 同源读取）；SmartRBAC 只认
+//     SmartAuth 写入 ctx 的立证标记（裸 X-Auth-Authorized 不再跳过本地 RBAC）
 //   - TrustedHeadersIdentity — 信任网关已验签、解析注入身份头 → ctx claims
 //     （zeus X-Auth-* 形态；handler 侧 ClaimsFrom 零样板读身份）
 //   - I18n              — Accept-Language 国际化（LangFromCtx / Translate）

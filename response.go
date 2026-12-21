@@ -54,14 +54,9 @@ func ResponseMiddleware(opts ...ResponseOption) app.HandlerFunc {
 
 		// 标准协议端点逃生舱（OIDC /token、discovery、JWKS 等 RFC 载荷不允许
 		// 被业务包壳包裹——第三方按规范解析顶层字段）。handler 写响应前调用
-		// SkipResponseWrap 置标记；标记与响应体同生命周期，读取绝对可靠。
-		// 首选 RequestContext kv，兼容头随后清理，外部观察者看不到。
-		_, kvSkip := c.Get(skipWrapCtxKey)
-		hdrSkip := len(c.Response.Header.Peek(skipResponseWrapHeader)) > 0
-		if hdrSkip {
-			c.Response.Header.Del(skipResponseWrapHeader)
-		}
-		if kvSkip || hdrSkip {
+		// SkipResponseWrap 置 RequestContext kv 标记；标记与响应体同生命周期，
+		// 读取绝对可靠（单一机制，不落响应头、外部不可见）。
+		if _, kvSkip := c.Get(skipWrapCtxKey); kvSkip {
 			return
 		}
 
@@ -391,26 +386,21 @@ func hasCodeField(body []byte) bool {
 	return false
 }
 
-// skipWrapCtxKey 是包装豁免标记的 RequestContext kv 键（首选机制，
+// skipWrapCtxKey 是包装豁免标记的 RequestContext kv 键（唯一机制，
 // 不落响应头、外部不可见）。SkipResponseWrap 置位，ResponseMiddleware 读取。
 //
 //nolint:gosec // G101 误报：这是 RequestContext kv 的键名常量，非凭证
 const skipWrapCtxKey = "oekit_skip_response_wrap"
 
-// skipResponseWrapHeader 是包装豁免标记的兼容响应头（kv 的次级兼容层）。
-// 写入响应后由 ResponseMiddleware 读取并删除——外部观察者在该响应上不会看到它。
-const skipResponseWrapHeader = "X-Oekit-No-Wrap"
-
 // SkipResponseWrap 标记本响应跳过统一业务包壳（RFC 标准载荷端点用：
 // OIDC /token、/userinfo、discovery、JWKS 等，第三方按规范解析顶层字段）。
 // 必须在写响应体之前调用。
 //
-// 标记同时写入 RequestContext kv（首选，外部不可见）与 X-Oekit-No-Wrap
-// 兼容头；旧名 X-Zeus-No-Wrap 兼容读取已按承诺移除（#179）——仍写旧头的
-// 调用方行为退化为「不跳过包壳」，请改用本函数。
+// 标记只写入 RequestContext kv（单一机制，外部不可见）；次级兼容响应头
+// X-Oekit-No-Wrap 已按 BREAKING 移除，旧名 X-Zeus-No-Wrap 亦已移除（#179）
+// ——仍写这些头的调用方行为退化为「不跳过包壳」，请改用本函数。
 // 与 ResponseMiddleware 的 WithSkipPaths/WithSkipPrefixes 声明式跳过并存：
 // 本函数是 handler 级逃生舱（单响应），声明式跳过是路由级（整请求）。
 func SkipResponseWrap(c *app.RequestContext) {
 	c.Set(skipWrapCtxKey, true)
-	c.Response.Header.Set(skipResponseWrapHeader, "1")
 }

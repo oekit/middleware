@@ -3,7 +3,6 @@ package mw
 import (
 	"context"
 	stderrors "errors"
-	"sync/atomic"
 
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/oekit/logx"
@@ -13,20 +12,12 @@ import (
 
 // NotFoundErrChecker 是可注入的"资源未找到"错误检查函数。
 // 用于 Fail 的第二层判定，将特定错误映射为 HTTP 404。
-// 默认返回 false（无特殊 not-found 判定）。
-// 通过 WithNotFoundChecker option 按调用注入，或在构造时设置默认值。
+// 通过 WithNotFoundChecker option 按调用注入（未注入时不命中 not-found）。
 type NotFoundErrChecker func(err error) bool
-
-var notFoundChecker atomic.Pointer[NotFoundErrChecker]
 
 // failLog 带 component 属性的 scoped logger（平台契约 §3：
 // SDK 组件日志以 component 标识来源；此前直接用包级 logx 无 component）。
 var failLog = logx.Delegating("middleware-fail")
-
-func init() {
-	f := NotFoundErrChecker(func(error) bool { return false })
-	notFoundChecker.Store(&f)
-}
 
 // FailOption 配置 Fail 函数的行为。
 type FailOption func(*failOptions)
@@ -36,7 +27,7 @@ type failOptions struct {
 }
 
 // WithNotFoundChecker 设置 Fail 的"资源未找到"错误检查器。
-// 传入 nil 时使用全局默认 checker。
+// 传入 nil 视为未配置（不命中 not-found）。
 // 参数类型为命名类型 [NotFoundErrChecker]（2026-12-10 第五波：与包内其他
 // Option 收命名类型的习语对齐；Go 赋值兼容——func(error) bool 字面量与
 // 同形态函数值可直接传入，调用方零改动）。
@@ -85,21 +76,19 @@ func Fail(ctx context.Context, c *app.RequestContext, err error, opts ...FailOpt
 		writeBizError(c, bizErr, nil)
 		return
 	}
-	// Resolve not-found checker: per-call option overrides global default.
+	// Resolve not-found checker: 仅 per-call option（无包级全局默认）。
 	// 判定顺序按 godoc 编号钉死（#254）：tier 2 NotFoundErrChecker 先于
 	// tier 3 ErrNoInstances——同一错误同时命中两者时 checker 说了算（404），
 	// 与文档一致；旧实现反序，文档承诺的 404 被 503 顶掉。
-	checker := *notFoundChecker.Load()
+	var checker NotFoundErrChecker
 	if len(opts) > 0 {
 		o := &failOptions{}
 		for _, opt := range opts {
 			opt(o)
 		}
-		if o.notFoundChecker != nil {
-			checker = o.notFoundChecker
-		}
+		checker = o.notFoundChecker
 	}
-	if checker(err) {
+	if checker != nil && checker(err) {
 		ErrorResp(c, 404, "resource not found")
 		return
 	}

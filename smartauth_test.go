@@ -75,10 +75,10 @@ func hasTrustHeaders(c *app.RequestContext, names TrustHeaderNames) []string {
 	return left
 }
 
-// TestVerifyGatewayTrust_LoopbackNoSignature 回环来源立证（网关/边车同机
-// 形态）：无需签名即通过，身份头保留（已立证）。
+// TestVerifyGatewayTrust_LoopbackNoSignature 显式开启 TrustLoopback 时回环
+// 来源立证（网关/边车同机形态）：无需签名即通过，身份头保留（已立证）。
 func TestVerifyGatewayTrust_LoopbackNoSignature(t *testing.T) {
-	trust := GatewayTrust{Secret: []byte("sec")}
+	trust := GatewayTrust{Secret: []byte("sec"), TrustLoopback: true}
 	c := newTrustCtx(t, "GET", "/api/users", "127.0.0.1",
 		ut.Header{Key: "X-Auth-User-ID", Value: " u42 "},
 		ut.Header{Key: "X-Auth-Username", Value: "alice"},
@@ -103,12 +103,29 @@ func TestVerifyGatewayTrust_LoopbackNoSignature(t *testing.T) {
 	}
 }
 
+// TestVerifyGatewayTrust_LoopbackDefaultRejected 零值 fail-closed：未显式
+// 开启 TrustLoopback 时，回环来源仅带身份头（无签名）按伪造拒绝并剥头——
+// 回环不再缺省可信。
+func TestVerifyGatewayTrust_LoopbackDefaultRejected(t *testing.T) {
+	trust := GatewayTrust{Secret: []byte("sec")}
+	c := newTrustCtx(t, "GET", "/api/admin", "127.0.0.1",
+		ut.Header{Key: "X-Auth-User-ID", Value: "admin"},
+		ut.Header{Key: "X-Auth-Role-IDs", Value: "9"},
+		ut.Header{Key: "X-Auth-Authorized", Value: GatewayAuthorizedValue},
+	)
+	if _, ok := VerifyGatewayTrust(trust, c); ok {
+		t.Fatal("零值 TrustLoopback 时回环仅 UID 头不得立证（fail-closed）")
+	}
+	if left := hasTrustHeaders(c, trust.headerNames()); len(left) != 0 {
+		t.Fatalf("立证失败必须剥掉全部信任头，残留: %v", left)
+	}
+}
+
 // TestVerifyGatewayTrust_LoopbackDisabledRejectsUnsigned 回归（#261 验收①）：
 // TrustLoopback 显式 false 时回环来源不再自动可信——仅 UID 头（无签名）按
 // 伪造处理，返回 false 且剥净全部信任头（同 Pod/宿主内进程冒充面关死）。
 func TestVerifyGatewayTrust_LoopbackDisabledRejectsUnsigned(t *testing.T) {
-	disabled := false
-	trust := GatewayTrust{Secret: []byte("sec"), TrustLoopback: &disabled}
+	trust := GatewayTrust{Secret: []byte("sec"), TrustLoopback: false}
 	c := newTrustCtx(t, "GET", "/api/admin", "127.0.0.1",
 		ut.Header{Key: "X-Auth-User-ID", Value: "admin"},
 		ut.Header{Key: "X-Auth-Role-IDs", Value: "9"},
@@ -125,8 +142,7 @@ func TestVerifyGatewayTrust_LoopbackDisabledRejectsUnsigned(t *testing.T) {
 // TestVerifyGatewayTrust_LoopbackDisabledSignatureAttests 验收②：关闭回环
 // 豁免后，回环来源带合法签名仍立证成功——签名是唯一立证（生产跨容器形态）。
 func TestVerifyGatewayTrust_LoopbackDisabledSignatureAttests(t *testing.T) {
-	disabled := false
-	trust := GatewayTrust{Secret: []byte("sec"), TrustLoopback: &disabled}
+	trust := GatewayTrust{Secret: []byte("sec"), TrustLoopback: false}
 	c := signedTrustCtx(t, trust, "GET", "/api/users", "127.0.0.1",
 		ut.Header{Key: "X-Auth-User-ID", Value: "u42"},
 	)
@@ -136,11 +152,10 @@ func TestVerifyGatewayTrust_LoopbackDisabledSignatureAttests(t *testing.T) {
 	}
 }
 
-// TestVerifyGatewayTrust_LoopbackExplicitTrue 显式 true 与零值同义：回环
-// 免签名立证（存量语义的显式声明形态）。
+// TestVerifyGatewayTrust_LoopbackExplicitTrue 显式 true 才开启回环免签名
+// 立证（零值 false 为 fail-closed，不再与零值同义）。
 func TestVerifyGatewayTrust_LoopbackExplicitTrue(t *testing.T) {
-	enabled := true
-	trust := GatewayTrust{Secret: []byte("sec"), TrustLoopback: &enabled}
+	trust := GatewayTrust{Secret: []byte("sec"), TrustLoopback: true}
 	c := newTrustCtx(t, "GET", "/api/users", "127.0.0.1",
 		ut.Header{Key: "X-Auth-User-ID", Value: "u42"},
 	)
@@ -152,10 +167,9 @@ func TestVerifyGatewayTrust_LoopbackExplicitTrue(t *testing.T) {
 // TestVerifyGatewayTrust_LoopbackDisabledExplicitTrustedSource 关闭回环豁免
 // 不等于回环永久不可信：TrustedSources 显式命中仍走来源立证（显式声明优先）。
 func TestVerifyGatewayTrust_LoopbackDisabledExplicitTrustedSource(t *testing.T) {
-	disabled := false
 	trust := GatewayTrust{
 		Secret:         []byte("sec"),
-		TrustLoopback:  &disabled,
+		TrustLoopback:  false,
 		TrustedSources: []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")},
 	}
 	c := newTrustCtx(t, "GET", "/api/users", "127.0.0.1",
@@ -419,7 +433,7 @@ func loadClaims(c *app.RequestContext) (TrustedClaims, bool) {
 func TestSmartAuth_GatewayOnlySuccess(t *testing.T) {
 	probe := &parseProbe{sub: Subject{UserID: "jwt-user"}}
 	az := &fakeAuthorizer{allowed: true}
-	trust := GatewayTrust{Secret: []byte("sec")}
+	trust := GatewayTrust{Secret: []byte("sec"), TrustLoopback: true}
 	h := SmartAuth(probe.parse, &trust,
 		WithSmartAuthMode(AuthModeGatewayOnly),
 		WithSmartAuthAuthorizer(az),
@@ -470,9 +484,8 @@ func TestSmartAuth_GatewayOnlyForgedRejected401(t *testing.T) {
 // TrustLoopback=false 经 SmartAuth 装配后同样生效——回环来源仅带身份头
 // （无签名）401，且伪造身份头在响应前已被剥净（生产同机冒充路径关死）。
 func TestSmartAuth_TrustLoopbackDisabledRejectsLoopbackForgery(t *testing.T) {
-	disabled := false
 	probe := &parseProbe{sub: Subject{UserID: "jwt-user"}}
-	trust := GatewayTrust{Secret: []byte("sec"), TrustLoopback: &disabled}
+	trust := GatewayTrust{Secret: []byte("sec"), TrustLoopback: false}
 	h := SmartAuth(probe.parse, &trust, WithSmartAuthMode(AuthModeGatewayOnly))
 	c := newTrustCtx(t, "GET", "/api/admin", "127.0.0.1",
 		ut.Header{Key: "X-Auth-User-ID", Value: "admin"},
@@ -857,26 +870,6 @@ func TestSmartRBAC_AttestedMarkerSkipsLocal(t *testing.T) {
 	}
 }
 
-// TestSmartRBAC_LegacyHeaderOptIn WithTrustAuthorizedHeader 显式兼容旧行为：
-// 裸 Authorized 头命中即跳过本地 RBAC（构造期告警，测试只钉行为面）。
-func TestSmartRBAC_LegacyHeaderOptIn(t *testing.T) {
-	localCalled := false
-	h := SmartRBAC(func(ctx context.Context, c *app.RequestContext) {
-		localCalled = true
-		c.Next(ctx)
-	}, WithTrustAuthorizedHeader())
-	c := newTrustCtx(t, "GET", "/api/users", "127.0.0.1",
-		ut.Header{Key: "X-Auth-Authorized", Value: GatewayAuthorizedValue},
-	)
-	h(context.Background(), c)
-	if localCalled {
-		t.Fatal("WithTrustAuthorizedHeader 显式兼容档：裸头命中应跳过本地 RBAC")
-	}
-	if c.IsAborted() {
-		t.Fatal("旧行为兼容档应放行")
-	}
-}
-
 // TestSmartRBAC_LocalFallback 未标记（缺席/非 "1"）/裸头（默认不信任）
 // 走本地 RBAC 兜底。
 func TestSmartRBAC_LocalFallback(t *testing.T) {
@@ -906,22 +899,6 @@ func TestSmartRBAC_NilLocalPanics(t *testing.T) {
 		}
 	}()
 	_ = SmartRBAC(nil)
-}
-
-// TestSmartRBAC_CustomAuthorizedHeader 自定义标记头名（旧行为兼容档）。
-func TestSmartRBAC_CustomAuthorizedHeader(t *testing.T) {
-	localCalled := false
-	h := SmartRBAC(func(ctx context.Context, c *app.RequestContext) {
-		localCalled = true
-		c.Next(ctx)
-	}, WithSmartRBACAuthorizedHeader("X-Gw-Authz"), WithTrustAuthorizedHeader())
-	c := newTrustCtx(t, "GET", "/x", "127.0.0.1",
-		ut.Header{Key: "X-Gw-Authz", Value: GatewayAuthorizedValue},
-	)
-	h(context.Background(), c)
-	if localCalled {
-		t.Fatal("自定义头命中（显式兼容档）应跳过本地 RBAC")
-	}
 }
 
 // TestSmartAuthRBAC_FullStack 全链路装配（下游 6 服务同款）：SmartAuth 立证

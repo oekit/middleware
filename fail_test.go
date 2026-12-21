@@ -99,9 +99,8 @@ func TestFail_ChainUnwrap(t *testing.T) {
 }
 
 // TestFail_WithNotFoundChecker 验证 Fail 的 WithNotFoundChecker option
-// 可以按调用覆盖全局 not-found checker。
+// 按调用注入 not-found checker（无包级全局默认）。
 func TestFail_WithNotFoundChecker(t *testing.T) {
-	// 全局 checker 默认返回 false（无 not-found 判定）
 	// 通过 WithNotFoundChecker 按调用注入自定义 checker
 	customErr := stderrors.New("custom not found")
 	c := &app.RequestContext{}
@@ -116,11 +115,21 @@ func TestFail_WithNotFoundChecker(t *testing.T) {
 		t.Errorf("body: got %q, want contains 'resource not found'", body)
 	}
 
-	// 不传 option 时走全局默认 checker（返回 false → 500）
+	// 不传 option 时无 checker（不命中 not-found → 500）
 	c2 := &app.RequestContext{}
 	Fail(context.Background(), c2, customErr)
 	if c2.Response.StatusCode() != 500 {
 		t.Errorf("status without option: got %d, want 500", c2.Response.StatusCode())
+	}
+}
+
+// TestFail_NilNotFoundChecker WithNotFoundChecker(nil) 视为未配置：
+// 不命中 not-found，落 500 fallback（与不传 option 同口径）。
+func TestFail_NilNotFoundChecker(t *testing.T) {
+	c := &app.RequestContext{}
+	Fail(context.Background(), c, stderrors.New("plain error"), WithNotFoundChecker(nil))
+	if c.Response.StatusCode() != 500 {
+		t.Errorf("status with nil checker: got %d, want 500", c.Response.StatusCode())
 	}
 }
 
@@ -198,7 +207,7 @@ func TestFail_CheckerBeforeNoInstances(t *testing.T) {
 		t.Fatalf("body: got %q, want contains 'resource not found'", body)
 	}
 
-	// 只命中 ErrNoInstances（默认 checker 恒 false）→ HTTP 503 + body code 50300 不回归
+	// 只命中 ErrNoInstances（未传 checker）→ HTTP 503 + body code 50300 不回归
 	c2 := &app.RequestContext{}
 	Fail(context.Background(), c2, wrapped)
 	if c2.Response.StatusCode() != 503 {
