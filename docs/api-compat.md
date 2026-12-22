@@ -47,7 +47,7 @@ breaking = 改已有导出符号的签名 / 改可观测语义 / 改默认值 / 
 
 | 包 | 级别 | since | 本仓承诺 |
 |---|---|---|---|
-| `.`（包名 `mw`） | Stable | v0.33.0 | Hertz 标准中间件栈根包：同一 minor 线内只 additive |
+| `.`（包名 `mw`） | Stable | v0.34.0 | Hertz 标准中间件栈根包：同一 minor 线内只 additive |
 | `hmw` | Stable | v0.21.0 | trace_id Hertz 中间件：同一 minor 线内只 additive |
 | `chainmw` | Experimental | v0.7.0 | 不承诺兼容，升级风险自负 |
 | `contrib` | Experimental | v0.25.0 | hertz-contrib 桥接层，不承诺兼容 |

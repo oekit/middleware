@@ -288,71 +288,11 @@ func TestResponseMiddleware_SkipEmptyBody(t *testing.T) {
 	assert.DeepEqual(t, "", string(c.Response.Body()))
 }
 
-func TestHasCodeField(t *testing.T) {
-	tests := []struct {
-		name string
-		body string
-		want bool
-	}{
-		{"empty", "", false},
-		{"no code", `{"data":"hello"}`, false},
-		{"has code", `{"code":0,"data":"hello"}`, true},
-		{"code as value", `{"x":"code"}`, false},
-		{"code with spaces", `{ "code" : 0 }`, true},
-		{"nested code", `{"a":{"code":1}}`, false},
-		// 顶层数组：方括号同层计数后，元素对象的 "code" 在 depth>=2，
-		// 不该被误判为顶层键而跳过包装（顶层数组 body 应照常包装）。
-		{"top-level array element code", `[{"code":1},{"code":2}]`, false},
-		{"top-level array string code", `[{"x":"code"}]`, false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := hasCodeField([]byte(tt.body))
-			if got != tt.want {
-				t.Errorf("hasCodeField(%q) = %v, want %v", tt.body, got, tt.want)
-			}
-		})
-	}
-}
-
-// TestHasCodeField_StringWithBraces 回归测试（L6）：JSON 字符串值内部的
-// { } " 不得干扰顶层 "code" 字段的层级判断 —— 此前的花括号深度计数
-// 会被 `{"data":"{"}` 这类值骗过（漏判 → 重复包装，或误判嵌套）。
-func TestHasCodeField_StringWithBraces(t *testing.T) {
-	tests := []struct {
-		name string
-		body string
-		want bool
-	}{
-		// 花括号出现在字符串值内，随后才是顶层 code
-		{"brace in string value then code", `{"data":"{","code":1}`, true},
-		{"close brace in string value then code", `{"data":"}","code":2}`, true},
-		{"escaped json in string value", `{"data":"{\"code\":1}"}`, false},
-		{"nested object with brace-string", `{"a":{"b":"{","code":2}}`, false},
-		// 字符串值内的转义引号
-		{"escaped quote inside string", `{"data":"a\"b{","code":3}`, true},
-		{"escaped backslash then quote", `{"data":"x\\","code":4}`, true},
-		// "code" 是字符串值而非键
-		{"code as string value", `{"x":"code"}`, false},
-		{"code as string value with colon after", `{"x":"code", "y":1}`, false},
-		// 常规用例不回退
-		{"top-level code", `{"code":0,"data":null}`, true},
-		{"nested code only", `{"a":{"code":1}}`, false},
-		{"empty object", `{}`, false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := hasCodeField([]byte(tt.body))
-			if got != tt.want {
-				t.Errorf("hasCodeField(%q) = %v, want %v", tt.body, got, tt.want)
-			}
-		})
-	}
-}
-
-// TestResponseMiddleware_NoDoubleWrapWhenBracesInString 端到端验证：字符串值
-// 含花括号且带顶层 code 的响应不会被重复包装（L6 回归）。
-func TestResponseMiddleware_NoDoubleWrapWhenBracesInString(t *testing.T) {
+// TestResponseMiddleware_WrapsRawJSONWithCodeField 钉住显式标记契约：业务
+// 裸 JSON 即使顶层恰含 "code" 字段也照常统一包装（不再做内容嗅探——旧实现
+// 会静默跳过包装，造成响应契约分叉）。需要原样输出的响应显式调用
+// SkipResponseWrap 或走 WithSkipPaths/WithSkipPrefixes。
+func TestResponseMiddleware_WrapsRawJSONWithCodeField(t *testing.T) {
 	c := app.NewContext(128)
 	c.Request.SetRequestURI("/test")
 	c.Response.SetStatusCode(consts.StatusOK)
@@ -362,7 +302,42 @@ func TestResponseMiddleware_NoDoubleWrapWhenBracesInString(t *testing.T) {
 	handler := ResponseMiddleware()
 	handler(context.Background(), c)
 
-	assert.DeepEqual(t, `{"data":"{","code":1}`, string(c.Response.Body()))
+	var got struct {
+		Code int             `json:"code"`
+		Data json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(c.Response.Body(), &got); err != nil {
+		t.Fatalf("response body not valid JSON envelope: %s (%v)", c.Response.Body(), err)
+	}
+	if got.Code != 0 {
+		t.Fatalf("envelope code = %d, want 0", got.Code)
+	}
+	if string(got.Data) != `{"data":"{","code":1}` {
+		t.Fatalf("envelope data = %s, want original raw JSON", got.Data)
+	}
+}
+
+// TestResponseMiddleware_NoDoubleWrapForSuccessResp SuccessResp 写出统一信封
+// 后设置显式已包装标记，ResponseMiddleware 不再二次包装。
+func TestResponseMiddleware_NoDoubleWrapForSuccessResp(t *testing.T) {
+	c := app.NewContext(128)
+	c.Request.SetRequestURI("/test")
+	c.Response.Header.Set("Content-Type", "application/json")
+	SuccessResp(c, map[string]any{"x": 1})
+
+	handler := ResponseMiddleware()
+	handler(context.Background(), c)
+
+	var got struct {
+		Code int             `json:"code"`
+		Data json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(c.Response.Body(), &got); err != nil {
+		t.Fatalf("response body not valid JSON envelope: %s (%v)", c.Response.Body(), err)
+	}
+	if got.Code != 0 || string(got.Data) != `{"x":1}` {
+		t.Fatalf("SuccessResp wrapped again or changed: code=%d data=%s", got.Code, got.Data)
+	}
 }
 
 // --- L7: RateLimitMiddlewareWithLimiter 显式生命周期 ---
