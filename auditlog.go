@@ -881,19 +881,26 @@ func NewBufferedSink[T any](inner BatchSink[T], opts ...BufferedSinkOption[T]) *
 // 无锁，窗口内 Close 完成 drain 退出后发送仍成功（ch 永不关闭），事件滞留
 // channel 永不 flush 且不计数不留痕 = 静默漏记；审计面漏记比多记危险（#141）。
 func (b *BufferedSink[T]) Sink(ctx context.Context, ev T) error {
+	// closed 判定 + 入队仍在 RLock 内原子完成；但丢弃处置必须在释放读锁
+	// 之后调用：drop 会走消费方 OnDrop/dropDetail 回调（可能慢、也可能
+	// 重入 Close/Sink）。持 RLock 调用回调时，OnDrop 里 Close 的写锁（或
+	// Close 写者排队后递归 Sink 的 RLock）会与当前读锁互等，直接死锁。
+	reason := ""
 	b.mu.RLock()
-	defer b.mu.RUnlock()
 	if b.closed {
-		b.drop(ev, "closing")
-		return nil
+		reason = "closing"
+	} else {
+		select {
+		case b.ch <- ev:
+			b.mu.RUnlock()
+			return nil
+		default:
+			reason = "buffer_full"
+		}
 	}
-	select {
-	case b.ch <- ev:
-		return nil
-	default:
-		b.drop(ev, "buffer_full")
-		return nil
-	}
+	b.mu.RUnlock()
+	b.drop(ev, reason)
+	return nil
 }
 
 // Dropped 返回累计丢弃事件数（背压观测口：>0 说明下游消费能力不足或
