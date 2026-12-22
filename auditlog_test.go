@@ -940,6 +940,209 @@ func TestBufferedSink_ConcurrentSinkClose(t *testing.T) {
 	}
 }
 
+// TestBufferedSink_OnDropReentrantCloseAndSinkNoDeadlock 回归：OnDrop 在
+// 丢弃路径的读锁内被同步调用——回调里重入 Close/Sink 会死锁（Close 的写锁
+// 等 Sink 持有的 RLock；或 Close 写者排队后递归 Sink 的新 RLock 被写者优先
+// 挡住）。修复后先释放读锁再调用 drop/OnDrop，回调重入 Close+Sink 均返回。
+func TestBufferedSink_OnDropReentrantCloseAndSinkNoDeadlock(t *testing.T) {
+	flushEntered := make(chan struct{})
+	releaseFlush := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseFlush) }) }
+	t.Cleanup(release)
+
+	var firstFlush sync.Once
+	var reentrant atomic.Bool
+	var dropCalls atomic.Int32
+	var reentrantSinkErr error
+	closeErr := make(chan error, 1)
+	reentrantDone := make(chan struct{})
+
+	var buf *BufferedSink[oplogRow]
+	buf = NewBufferedSink(func(_ context.Context, _ []oplogRow) error {
+		firstFlush.Do(func() {
+			close(flushEntered)
+			<-releaseFlush // 卡住 run：缓冲容量 1 被第二条事件占满
+		})
+		return nil
+	},
+		WithSinkBufferSize[oplogRow](1),
+		WithSinkBatchSize[oplogRow](1),
+		WithSinkFlushInterval[oplogRow](time.Hour),
+		WithSinkOnDrop[oplogRow](func(ev oplogRow) {
+			dropCalls.Add(1)
+			if !reentrant.CompareAndSwap(false, true) {
+				return
+			}
+			// 首次丢弃回调内重入 Sink 与 Close：原实现此刻仍持 Sink 的
+			// RLock，OnDrop 返回前 Close 永远拿不到写锁。
+			reentrantSinkErr = buf.Sink(context.Background(), ev)
+			close(reentrantDone)
+			closeErr <- buf.Close(context.Background())
+		}),
+	)
+
+	// 第一条被 run 取走并卡在 inner flush；第二条填满容量 1 的缓冲；第三条
+	// 确定走 buffer_full → OnDrop（在回调内重入 Sink/Close）。
+	_ = buf.Sink(context.Background(), oplogRow{Action: "first"})
+	select {
+	case <-flushEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first flush did not start")
+	}
+	_ = buf.Sink(context.Background(), oplogRow{Action: "second"})
+
+	sinkDone := make(chan struct{})
+	go func() {
+		_ = buf.Sink(context.Background(), oplogRow{Action: "third"})
+		close(sinkDone)
+	}()
+
+	select {
+	case <-reentrantDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("OnDrop reentrant Sink deadlocked")
+	}
+	release()
+
+	select {
+	case <-sinkDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Sink deadlocked after OnDrop reentrant Close")
+	}
+	select {
+	case err := <-closeErr:
+		if err != nil {
+			t.Fatalf("reentrant Close err: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("OnDrop reentrant Close deadlocked")
+	}
+
+	if reentrantSinkErr != nil {
+		t.Fatalf("reentrant Sink err: %v", reentrantSinkErr)
+	}
+	if got := dropCalls.Load(); got < 2 {
+		t.Fatalf("OnDrop calls = %d, want >= 2 (outer buffer_full + recursive buffer_full)", got)
+	}
+	if got := buf.Dropped(); got < 2 {
+		t.Fatalf("Dropped = %d, want >= 2", got)
+	}
+}
+
+// TestBufferedSink_OnDropReentrantConcurrentSinkClose -race 并发回归：
+// OnDrop 重入 Sink/Close 的同时，多 goroutine 并发 Sink 与外部 Close。
+// 断言无竞态、无死锁、所有 Close 返回 nil，且每条事件都能在 flushed 与
+// Dropped 两个去向之一观测到（不漏记）。
+func TestBufferedSink_OnDropReentrantConcurrentSinkClose(t *testing.T) {
+	flushEntered := make(chan struct{})
+	releaseFlush := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseFlush) }) }
+	t.Cleanup(release)
+
+	var firstFlush sync.Once
+	var flushed atomic.Int64
+	var reentrant atomic.Bool
+	var dropCalls atomic.Int32
+	var reentrantSinkErr error
+	reentrantDone := make(chan struct{})
+
+	type closeResult struct {
+		source string
+		err    error
+	}
+	closeResults := make(chan closeResult, 2)
+
+	var buf *BufferedSink[oplogRow]
+	buf = NewBufferedSink(func(_ context.Context, rows []oplogRow) error {
+		flushed.Add(int64(len(rows)))
+		firstFlush.Do(func() {
+			close(flushEntered)
+			<-releaseFlush
+		})
+		return nil
+	},
+		WithSinkBufferSize[oplogRow](1),
+		WithSinkBatchSize[oplogRow](1),
+		WithSinkFlushInterval[oplogRow](time.Hour),
+		WithSinkOnDrop[oplogRow](func(ev oplogRow) {
+			dropCalls.Add(1)
+			if !reentrant.CompareAndSwap(false, true) {
+				return
+			}
+			reentrantSinkErr = buf.Sink(context.Background(), ev)
+			close(reentrantDone)
+			closeResults <- closeResult{source: "OnDrop", err: buf.Close(context.Background())}
+		}),
+	)
+
+	_ = buf.Sink(context.Background(), oplogRow{Action: "first"})
+	select {
+	case <-flushEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first flush did not start")
+	}
+	_ = buf.Sink(context.Background(), oplogRow{Action: "second"})
+
+	const writers = 8
+	const perWriter = 100
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for w := 0; w < writers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for i := 0; i < perWriter; i++ {
+				_ = buf.Sink(context.Background(), oplogRow{Action: fmt.Sprint(i)})
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-start
+		closeResults <- closeResult{source: "external", err: buf.Close(context.Background())}
+	}()
+	close(start)
+
+	select {
+	case <-reentrantDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("OnDrop reentrant Sink deadlocked under concurrent Sink/Close")
+	}
+	release()
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("concurrent Sink/Close deadlocked with reentrant OnDrop")
+	}
+
+	if reentrantSinkErr != nil {
+		t.Fatalf("reentrant Sink err: %v", reentrantSinkErr)
+	}
+	if got := dropCalls.Load(); got < 2 {
+		t.Fatalf("OnDrop calls = %d, want >= 2", got)
+	}
+	for i := 0; i < 2; i++ {
+		res := <-closeResults
+		if res.err != nil {
+			t.Fatalf("%s Close err: %v", res.source, res.err)
+		}
+	}
+	attempted := int64(2 + writers*perWriter)
+	if got := flushed.Load() + buf.Dropped(); got < attempted {
+		t.Fatalf("flushed %d + dropped %d < attempted %d (event lost)", flushed.Load(), buf.Dropped(), attempted)
+	}
+}
+
 // TestBufferedSink_CloseTimeoutErrorPropagates 回归钉（#209）：Close 超时错误
 // 只活在首调用栈曾是假成功源——首调超时后，后续 Close（哪怕 ctx 宽裕）必须
 // 回读同一份真实终态，不得返回 nil。
