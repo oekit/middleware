@@ -7,10 +7,8 @@ import (
 	"runtime/debug"
 	"time"
 
-	"github.com/oekit/concurrency/async"
 	"github.com/oekit/core/chain"
 	"github.com/oekit/logx"
-	pkgerrors "github.com/oekit/pkg/errors"
 )
 
 var recoveryLog = logx.Delegating("chainmw-recovery")
@@ -147,7 +145,7 @@ func Recovery(opts ...RecoveryOption) chain.Middleware {
 		return func(ctx context.Context, req any) (resp any, err error) {
 			defer func() {
 				if r := recover(); r != nil {
-					pv := &chain.PanicError{Value: r, Stack: string(debug.Stack())}
+					pv := &chain.PanicError{Value: r, Stack: debug.Stack()}
 					// 先上报、后打日志（#138）：日志路径出问题时上报钩子已执行。
 					cfg.reportIsolated(ctx, req, pv)
 					cfg.logPanic(ctx, req, pv, "")
@@ -200,9 +198,8 @@ func (c *recoveryConfig) logIsolatedPanic(ctx context.Context, msg, panicKey str
 
 // logPanic 输出 panic 日志（panic 隔离，#138）。字段顺序：自定义构建器优先；
 // 默认 panic/stack/kind/op（无 transport 上下文时 kind/op 为 "-"）。
-// task 非空（下游返回的是 async.Labeled 收编载体，经 asPanicError 适配）时
-// 末尾追加 task 字段回显——async 的 Task 标签在适配成 *chain.PanicError 后
-// 只剩这一处可观测面（#331）；自定义构建器看不到 Task，同样在此补挂。
+// task 非空（下游返回的是并发 Labeled 收编载体，Task 字段随载体单源）时
+// 末尾追加 task 字段回显；自定义构建器看不到 Task，同样在此补挂。
 func (c *recoveryConfig) logPanic(ctx context.Context, req any, pv *chain.PanicError, task string) {
 	// 与 reportIsolated 同款隔离：panic 值是 Error() 会炸的 error 时，把
 	// pv.Value 塞进 kv 交给日志后端（slog logValue 直接调 err.Error()）就会
@@ -218,7 +215,7 @@ func (c *recoveryConfig) logPanic(ctx context.Context, req any, pv *chain.PanicE
 		kvs = c.fields(ctx, req, pv)
 	} else {
 		kind, op := transportInfo(ctx)
-		kvs = []any{"panic", pv.Value, "stack", pv.Stack, "kind", kind, "op", op}
+		kvs = []any{"panic", pv.Value, "stack", string(pv.Stack), "kind", kind, "op", op}
 	}
 	if task != "" {
 		kvs = append(kvs, "task", task)
@@ -227,54 +224,21 @@ func (c *recoveryConfig) logPanic(ctx context.Context, req any, pv *chain.PanicE
 }
 
 // asPanicError 把下游以 error 形式返回的 panic 收编载体统一成
-// *chain.PanicError（上报/日志钩子的固定参数形态），并回传任务标签
-// （仅 async.Labeled 变体非空）。返回 (nil, "") 表示 err 不是 panic 错误，
+// *chain.PanicError（= pkg/errors.PanicError 别名，core v0.24.0 起全矩阵
+// 单一载体），并回传 Task 标签。返回 (nil, "") 表示 err 不是 panic 错误，
 // 普通业务错误不触发上报/日志。
 //
-// #331 / core#194：判定必须 errors.As 而非精确断言 err.(*chain.PanicError)
-// ——被任何一层 %w 包装（中间件再包、Timeout 收编后再 wrap）精确断言就
-// 静默失效，上报钩子与日志整条漏掉。org 内三个收编载体逐一匹配：
-//
-//   - *chain.PanicError：本链原生载体，**原指针透传**（identity 不变，
-//     既有调用方/测试依赖同一指针）；
-//   - *pkgerrors.PanicError：org panic 收编单源（#381，errors.Recovered 产出）；
-//   - *async.PanicError：concurrency 统一载体（RunSafe*/FanIn/singleflight），
-//     额外携带 Task 标签。
-//
-// ⚠️ **分支顺序有约束**：async 分支必须排在 pkg 分支之前——concurrency v0.46.0
-// 起 *async.PanicError 可被 errors.As 判成 *pkgerrors.PanicError（跨载体单向
-// 互认，concurrency#470），pkg 分支在前会把 async 载体抢先适配掉、丢掉 Task
-// 标签（日志丢 task= 回显）。
-//
-// 后两者是**适配**（复制 Value/Stack 进 *chain.PanicError 供钩子消费，
-// Stack []byte → string）：返回给调用方的 err 本体不改、错误链不动，
-// 调用方 errors.As 照旧直达原载体。
-//
-// 不做 type alias 统一（Option C）：core/chain.PanicError 的 Stack 是
-// string、Error() 文案也不同，改 alias 波及 core/middleware/hertz/kitex/
-// concurrency 五仓与下游字符串断言——适配层把破坏面收敛在本包内。
-// 新增收编载体类型时在此追加一个 errors.As 分支即可。
+// #331 / core#194：判定必须 errors.As 而非精确断言——被任何一层 %w 包装
+// （中间件再包、Timeout 收编后再 wrap）精确断言就静默失效，上报钩子与日志
+// 整条漏掉。concurrency/async 的 PanicError 自 v0.53.0 起已是同一类型别名，
+// 不再需要多分支适配/单向 As 互认桥。
 func asPanicError(err error) (pe *chain.PanicError, task string) {
 	if err == nil {
 		return nil, ""
 	}
-	var chainPE *chain.PanicError
-	if errors.As(err, &chainPE) {
-		return chainPE, ""
-	}
-	// ⚠️ **async 分支必须排在 pkg 分支之前**（concurrency v0.46.0 起）：
-	// *async.PanicError 新增了 As 方法，能被 errors.As 判成 *pkgerrors.PanicError
-	// （跨载体单向互认，concurrency#470）⇒ pkg 分支排在前面会把 async 载体
-	// 抢先吃掉，走不到带 Task 标签的适配分支 ⇒ 日志丢 task= 回显
-	// （回归见 TestRecoveryReportsAsyncPanicErrorReturnPath）。
-	// 反向不成立：pkg 载体没有指向 async 的 As ⇒ 纯 pkg 错误不会误入本分支。
-	var asyncPE *async.PanicError
-	if errors.As(err, &asyncPE) {
-		return &chain.PanicError{Value: asyncPE.Value, Stack: string(asyncPE.Stack)}, asyncPE.Task
-	}
-	var pkgPE *pkgerrors.PanicError
-	if errors.As(err, &pkgPE) {
-		return &chain.PanicError{Value: pkgPE.Value, Stack: string(pkgPE.Stack)}, ""
+	var p *chain.PanicError
+	if errors.As(err, &p) {
+		return p, p.Task
 	}
 	return nil, ""
 }

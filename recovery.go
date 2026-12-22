@@ -138,7 +138,7 @@ func RecoveryMiddleware(opts ...RecoveryOption) app.HandlerFunc {
 					"path", string(c.Request.URI().Path()),
 				)
 			}
-			return append(kvs, "stack", pv.Stack)
+			return append(kvs, "stack", string(pv.Stack))
 		}),
 		// SentryReporter 桥接：内核已做上报 panic 隔离（隔离日志文案/字段
 		// 与 v0.8.0 前 safeReport 一致），此处直接透传调用。
@@ -147,7 +147,7 @@ func RecoveryMiddleware(opts ...RecoveryOption) app.HandlerFunc {
 				return
 			}
 			if c, ok := req.(*app.RequestContext); ok {
-				cfg.PanicReporter.Report(ctx, c, pv.Value, pv.Stack)
+				cfg.PanicReporter.Report(ctx, c, pv.Value, string(pv.Stack))
 			}
 		}),
 	)
@@ -187,5 +187,5 @@ func (cfg *RecoveryOptions) writePanicResponse(ctx context.Context, c *app.Reque
 			}()
 		}
 	}()
-	cfg.ErrorHandler(c, pv.Value, pv.Stack)
+	cfg.ErrorHandler(c, pv.Value, string(pv.Stack))
 }
