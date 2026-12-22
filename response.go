@@ -28,8 +28,8 @@ type Response struct {
 //
 // 功能:
 //   - 从 RequestContext 中读取 trace_id（由 TraceIDMiddleware 注入），写入响应体
-//   - 拦截 handler 返回的裸 JSON（不含 "code" 字段），自动包装为 {code, data, message, trace_id}
-//   - 如果 handler 已通过 SuccessResp/ErrorResp 写入了带 "code" 的响应，不会重复包装
+//   - 拦截 handler 返回的裸 JSON，自动包装为 {code, data, message, trace_id}
+//   - 已写出统一响应（SuccessResp/SuccessRespMsg/ErrorResp/Fail）或调用 SkipResponseWrap 的响应不再包装（显式标记，不做 JSON 内容嗅探）
 //   - 跳过非 JSON 响应、非 200 状态码、空 body
 //
 // 声明式跳过（与 SkipResponseWrap 并存）:
@@ -72,12 +72,6 @@ func ResponseMiddleware(opts ...ResponseOption) app.HandlerFunc {
 
 		ct := string(c.Response.Header.ContentType())
 		if !strings.Contains(ct, "application/json") {
-			return
-		}
-
-		// 快速检查：如果 body 已经包含 "code" 字段，不重复包装。
-		// 使用简单的字符串搜索避免完整 JSON 反序列化。
-		if hasCodeField(body) {
 			return
 		}
 
@@ -272,6 +266,7 @@ func getStatusMapper() StatusMapper {
 // 自定义码归为 400）。这样网关/监控能基于 HTTP 状态码正确识别错误率。
 // 调用后会自动 c.Abort()，后续 handler 不再执行。
 func ErrorResp(c *app.RequestContext, code int, message string) {
+	markEnvelopeWritten(c)
 	c.JSON(getStatusMapper()(code), Response{
 		Code: code, Data: nil, Message: message, TraceID: hmw.FromRequestContext(c),
 	})
@@ -302,6 +297,7 @@ func writeBizError(c *app.RequestContext, bizErr *errors.BizError, data any) {
 			"biz_code", bizErr.BizCode, "http_code", bizErr.HTTPCode, "resolved", httpCode)
 		httpCode = 500
 	}
+	markEnvelopeWritten(c)
 	c.JSON(httpCode, Response{
 		Code: bizErr.BizCode, Data: data, Message: bizErr.Message, TraceID: hmw.FromRequestContext(c),
 	})
@@ -311,8 +307,9 @@ func writeBizError(c *app.RequestContext, bizErr *errors.BizError, data any) {
 // SuccessResp 写入成功响应。
 //
 // 响应格式: {"code": 0, "data": <data>, "message": "success", "trace_id": "..."}
-// 由于已经包含 "code" 字段，ResponseMiddleware 不会重复包装。
+// 写出前设置已包装标记，ResponseMiddleware 不会重复包装。
 func SuccessResp(c *app.RequestContext, data any) {
+	markEnvelopeWritten(c)
 	c.JSON(consts.StatusOK, Response{
 		Code: 0, Data: data, Message: "success", TraceID: hmw.FromRequestContext(c),
 	})
@@ -322,68 +319,10 @@ func SuccessResp(c *app.RequestContext, data any) {
 //
 // 用法: mw.SuccessRespMsg(c, nil, "创建成功")
 func SuccessRespMsg(c *app.RequestContext, data any, message string) {
+	markEnvelopeWritten(c)
 	c.JSON(consts.StatusOK, Response{
 		Code: 0, Data: data, Message: message, TraceID: hmw.FromRequestContext(c),
 	})
-}
-
-// hasCodeField 快速检查 JSON body 顶层（depth==1）是否包含 "code" 字段。
-// 比完整 json.Unmarshal 更高效，避免分配中间对象。
-//
-// 实现为 O(n) 单遍扫描：跟踪字符串字面量状态（含反斜杠转义）与花括号深度，
-// 字符串值内部的 { } " 不会干扰层级判断 —— 此前简单的花括号计数会被
-// `{"data":"{"}` 这类包含花括号的字符串值骗过，导致顶层 "code" 漏判
-// （重复包装）或嵌套对象误判。
-func hasCodeField(body []byte) bool {
-	const key = `"code"`
-	s := string(body)
-	depth := 0
-	inString := false
-	escaped := false
-
-	for i := range len(s) {
-		b := s[i]
-
-		if inString {
-			if escaped {
-				escaped = false
-				continue
-			}
-			switch b {
-			case '\\':
-				escaped = true
-			case '"':
-				// 字符串结束：若处于 depth==1 且恰好是 "code"，
-				// 向后跳过空白找 ':' 确认它是键而非同名字符串值。
-				if depth == 1 && i+1 >= len(key) && s[i+1-len(key):i+1] == key {
-					for j := i + 1; j < len(s); j++ {
-						c := s[j]
-						if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
-							continue
-						}
-						if c == ':' {
-							return true
-						}
-						break
-					}
-				}
-				inString = false
-			}
-			continue
-		}
-
-		switch b {
-		case '"':
-			inString = true
-		case '{', '[':
-			// 方括号同层计数：顶层数组的元素对象在 depth>=2，
-			// 其中的 "code" 字段不该被误判为顶层键而跳过包装。
-			depth++
-		case '}', ']':
-			depth--
-		}
-	}
-	return false
 }
 
 // skipWrapCtxKey 是包装豁免标记的 RequestContext kv 键（唯一机制，
@@ -391,6 +330,14 @@ func hasCodeField(body []byte) bool {
 //
 //nolint:gosec // G101 误报：这是 RequestContext kv 的键名常量，非凭证
 const skipWrapCtxKey = "oekit_skip_response_wrap"
+
+// markEnvelopeWritten 标记该响应已写出统一信封（SuccessResp/ErrorResp/Fail 等）：
+// ResponseMiddleware 见到标记即不再包装。这是**显式**标记机制——不做响应体
+// JSON 内容嗅探（顶层碰巧含 "code" 字段的业务裸 JSON 不再被静默跳过包装；
+// 需要原样输出的非信封响应请显式调用 SkipResponseWrap 或走跳过配置）。
+func markEnvelopeWritten(c *app.RequestContext) {
+	c.Set(skipWrapCtxKey, true)
+}
 
 // SkipResponseWrap 标记本响应跳过统一业务包壳（RFC 标准载荷端点用：
 // OIDC /token、/userinfo、discovery、JWKS 等，第三方按规范解析顶层字段）。

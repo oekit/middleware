@@ -266,9 +266,10 @@
 //	  "trace_id": "a1b2c3d4e5f6"  // 链路追踪 ID，用于日志关联
 //	}
 //
-// ResponseMiddleware 会自动拦截 handler 返回的裸 JSON（不含 code 字段），
-// 包装成上述格式。如果 handler 已通过 SuccessResp/ErrorResp 写入了带 code 的响应，
-// 中间件不会重复包装。
+// ResponseMiddleware 会自动拦截 handler 返回的裸 JSON 并包装成上述格式。
+// 通过 SuccessResp/SuccessRespMsg/ErrorResp/Fail 写出的统一信封或调用
+// SkipResponseWrap 标记的响应不再包装（显式标记；不再按 JSON 内容嗅探
+// 顶层 "code" 字段——裸业务响应即使恰含 code 字段也照常包装）。
 //
 // 生命周期: Stable
 package mw
