@@ -1,5 +1,9 @@
 
 
+## [v0.34.1] — 2026-12-23
+
+- fix(auditlog): BufferedSink.Sink 释放读锁后再调用 drop/OnDrop，避免回调重入 Close/Sink 死锁
+
 ## [v0.34.0] — 2026-12-22
 
 - BREAKING(response): ResponseMiddleware 删除顶层 "code" 字段 JSON 嗅探——改为显式已包装标记（SuccessResp/SuccessRespMsg/ErrorResp/Fail 自动置位；原样响应显式 SkipResponseWrap 或 WithSkipPaths/WithSkipPrefixes）；裸业务 JSON 即使顶层含 code 也统一包装
