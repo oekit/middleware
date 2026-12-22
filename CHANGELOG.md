@@ -1,5 +1,10 @@
 
 
+## [v0.33.0] — 2026-12-22
+
+- BREAKING: SmartRBAC 删除裸 Authorized 头旧行为兼容档（TrustAuthorizedHeader/AuthorizedHeader 及选项）；GatewayTrust.TrustLoopback 由 *bool 改为 bool（零值 false，fail-closed，回环须显式 true）；SkipResponseWrap 删除 X-Oekit-No-Wrap 兼容响应头（仅 RequestContext kv）；删除 WithStaticToken/WithVerifier 命名别名；fail.go 删除死全局 notFoundChecker
+refactor(chainmw): 适配 core v0.24.0 PanicError 单一载体 + 地板波
+
 ## [v0.32.0] — 2026-12-20
 
 - fix(ratelimit): MaxEntries 缺省回填护栏 100000 + 缺省护栏首触一次告警（#453）；fix(response): 空前缀回历史语义「匹配一切」+ 构造期 WARN（#126）；fix(contrib): WithIgnoreQueryOrder 归一化改字节级双射，编码 value/path 不再塌缩缓存键（#125）；fix(pprof): WithDebugPrefix 推导 fgprof 兄弟前缀同步隐藏 + 新增 WithDebugFgprofPrefix（#124）；fix(chainmw): Recovery 补下游以 *PanicError 形式返回的日志与上报路径（#123）；fix(csrf): Secret 空串构造期 fail-fast（#122）；fix(contrib/jwt): 签发与验签同源，密钥轮换后自签 token 不再被自家 401；fix(ratelimit): plainLimiter 跟版 concurrency Reserve 双返回签名；chore(deps): 三方依赖全量升级
