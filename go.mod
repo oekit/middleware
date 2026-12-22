@@ -20,13 +20,13 @@ require (
 	github.com/hertz-contrib/reverseproxy v1.0.6
 	github.com/hertz-contrib/sessions v1.0.3
 	github.com/larksuite/oapi-sdk-go/v3 v3.14.0
-	github.com/oekit/authx v0.20.0
-	github.com/oekit/concurrency v0.52.0
+	github.com/oekit/authx v0.22.0
+	github.com/oekit/concurrency v0.53.0
 	github.com/oekit/core/transport/hertzbridge v0.1.2
-	github.com/oekit/logx v0.16.0
-	github.com/oekit/metrics v0.5.0
-	github.com/oekit/registry v0.11.5
-	github.com/oekit/tracing v0.8.0
+	github.com/oekit/logx v0.17.0
+	github.com/oekit/metrics v0.6.0
+	github.com/oekit/registry v0.12.0
+	github.com/oekit/tracing v0.9.0
 	github.com/prometheus/client_golang v1.25.0
 	github.com/swaggo/http-swagger v1.3.4
 	golang.org/x/crypto v0.62.0
@@ -87,8 +87,8 @@ require (
 	github.com/jellydator/ttlcache/v2 v2.11.1 // indirect
 	github.com/klauspost/cpuid/v2 v2.4.2 // indirect
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
-	github.com/oekit/core v0.23.1
-	github.com/oekit/pkg v0.85.0
+	github.com/oekit/core v0.24.0
+	github.com/oekit/pkg v0.86.0
 	github.com/pkg/errors v0.9.1 // indirect
 	github.com/prometheus/client_model v0.6.3 // indirect
 	github.com/prometheus/common v0.74.0 // indirect

@@ -34,7 +34,7 @@ func TestRecoveryCapturesPanic(t *testing.T) {
 	if pv.Value != "boom" {
 		t.Errorf("pv.Value = %v, want boom", pv.Value)
 	}
-	if pv.Stack == "" {
+	if len(pv.Stack) == 0 {
 		t.Error("expected non-empty stack")
 	}
 
@@ -47,7 +47,7 @@ func TestRecoveryCapturesPanic(t *testing.T) {
 			t.Errorf("log missing %s: %s", want, out)
 		}
 	}
-	if !strings.Contains(out, "stack=") || pv.Stack == "" {
+	if !strings.Contains(out, "stack=") || len(pv.Stack) == 0 {
 		t.Errorf("log missing stack field: %s", out)
 	}
 }
@@ -155,7 +155,7 @@ func TestRecoveryReportsPanicErrorReturnPath(t *testing.T) {
 	rec := &captureLogger{}
 	called := false
 	var got *chain.PanicError
-	sentinel := &chain.PanicError{Value: "as-error", Stack: "fake-stack"}
+	sentinel := &chain.PanicError{Value: "as-error", Stack: []byte("fake-stack")}
 	h := chain.Finalize(func(_ context.Context, _ any) (any, error) {
 		return nil, sentinel
 	}, Recovery(
@@ -370,7 +370,7 @@ func TestRecoveryReportsWrappedPanicErrorReturnPath(t *testing.T) {
 	rec := &captureLogger{}
 	called := false
 	var got *chain.PanicError
-	sentinel := &chain.PanicError{Value: "wrapped-boom", Stack: "fake-stack"}
+	sentinel := &chain.PanicError{Value: "wrapped-boom", Stack: []byte("fake-stack")}
 	h := chain.Finalize(func(_ context.Context, _ any) (any, error) {
 		return nil, fmt.Errorf("inner middleware: %w", sentinel)
 	}, Recovery(
@@ -430,7 +430,7 @@ func TestRecoveryReportsAsyncPanicErrorReturnPath(t *testing.T) {
 	if !called {
 		t.Fatal("reporter must be called for *async.PanicError return path (#331)")
 	}
-	if got == nil || got.Value != "async-boom" || got.Stack != "async-stack" {
+	if got == nil || got.Value != "async-boom" || string(got.Stack) != "async-stack" {
 		t.Fatalf("reported pv = %+v, want Value=async-boom Stack=async-stack", got)
 	}
 	var aerrBack *async.PanicError
@@ -472,7 +472,7 @@ func TestRecoveryReportsPkgPanicErrorReturnPath(t *testing.T) {
 	if !called {
 		t.Fatal("reporter must be called for *pkgerrors.PanicError return path (#331)")
 	}
-	if got == nil || got.Value != "pkg-boom" || got.Stack != "pkg-stack" {
+	if got == nil || got.Value != "pkg-boom" || string(got.Stack) != "pkg-stack" {
 		t.Fatalf("reported pv = %+v, want Value=pkg-boom Stack=pkg-stack", got)
 	}
 	var perrBack *pkgerrors.PanicError
