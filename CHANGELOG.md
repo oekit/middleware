@@ -1,5 +1,9 @@
 
 
+## [v0.34.0] — 2026-12-22
+
+- BREAKING(response): ResponseMiddleware 删除顶层 "code" 字段 JSON 嗅探——改为显式已包装标记（SuccessResp/SuccessRespMsg/ErrorResp/Fail 自动置位；原样响应显式 SkipResponseWrap 或 WithSkipPaths/WithSkipPrefixes）；裸业务 JSON 即使顶层含 code 也统一包装
+
 ## [v0.33.0] — 2026-12-22
 
 - BREAKING: SmartRBAC 删除裸 Authorized 头旧行为兼容档（TrustAuthorizedHeader/AuthorizedHeader 及选项）；GatewayTrust.TrustLoopback 由 *bool 改为 bool（零值 false，fail-closed，回环须显式 true）；SkipResponseWrap 删除 X-Oekit-No-Wrap 兼容响应头（仅 RequestContext kv）；删除 WithStaticToken/WithVerifier 命名别名；fail.go 删除死全局 notFoundChecker
