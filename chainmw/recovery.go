@@ -145,7 +145,14 @@ func Recovery(opts ...RecoveryOption) chain.Middleware {
 		return func(ctx context.Context, req any) (resp any, err error) {
 			defer func() {
 				if r := recover(); r != nil {
-					pv := &chain.PanicError{Value: r, Stack: debug.Stack()}
+					// 恢复点带栈重抛载体（#479，Repanic）：回读原始值与恢复点采集
+					// 的原始栈（含 panic 原发 handler 帧）——裸重抛时 debug.Stack()
+					// 只剩 Recovery 自身的包装帧，日志/Sentry 上报丢失崩溃点。
+					value, stack, carried := UnwrapRepanic(r)
+					if !carried {
+						stack = debug.Stack()
+					}
+					pv := &chain.PanicError{Value: value, Stack: stack}
 					// 先上报、后打日志（#138）：日志路径出问题时上报钩子已执行。
 					cfg.reportIsolated(ctx, req, pv)
 					cfg.logPanic(ctx, req, pv, "")

@@ -179,8 +179,9 @@ h.Use(mw.RateLimitMiddleware(
 或返回裸 JSON，`ResponseMiddleware` 统一成 `{code, data, message, trace_id}`。
 
 如果你的响应由各 handler **自己构造**（与既有 API 对齐、自定义字段名如 `msg`、null 字段整个不出现等），
-不要让中间件接管响应——`ResponseMiddleware` 对顶层无 `code` 的裸 JSON 会包壳，对已含 `code` 的原样放行，
-但你没必要押在这条启发式判定上。两条路：
+不要让中间件接管响应——`ResponseMiddleware` 对裸 JSON 统一包壳（v0.34.1 起不再嗅探顶层 `code`，
+顶层已含 `code` 也会被重新包装）；需要原样输出用显式逃生舱 `SkipResponseWrap`（handler 级）或
+`WithSkipPaths`/`WithSkipPrefixes`（路由级）。两条路：
 
 ```go
 // 一键：TraceID → Recovery → AccessLog，响应构造权完全留在 handler

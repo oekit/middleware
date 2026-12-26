@@ -399,13 +399,21 @@ func TestAccessLogPanicRecord(t *testing.T) {
 			})))
 
 	var recovered any
+	var carriedStack []byte
 	func() {
-		defer func() { recovered = recover() }()
+		defer func() {
+			if r := recover(); r != nil {
+				recovered, carriedStack, _ = UnwrapRepanic(r)
+			}
+		}()
 		_, _ = h(ctx, nil)
 	}()
 
 	if recovered != "db explode" {
-		t.Fatalf("panic 应按原值重抛，got %v", recovered)
+		t.Fatalf("panic 应按原值重抛（经带栈载体，#479），got %v", recovered)
+	}
+	if len(carriedStack) == 0 {
+		t.Fatal("panic 重抛必须携带恢复点采集的原始栈（#479）")
 	}
 	if !sinkCalled {
 		t.Fatal("panic 请求应喂 sink")
@@ -523,11 +531,15 @@ func TestAccessLogSilentSkipAndPanic(t *testing.T) {
 			WithSink(func(_ context.Context, _ any, r AccessRecord) error { got = r; return nil })))
 	var recovered any
 	func() {
-		defer func() { recovered = recover() }()
+		defer func() {
+			if r := recover(); r != nil {
+				recovered, _, _ = UnwrapRepanic(r)
+			}
+		}()
 		_, _ = ph(pctx, nil)
 	}()
 	if recovered != "db explode" {
-		t.Fatalf("panic 应按原值重抛，got %v", recovered)
+		t.Fatalf("panic 应按原值重抛（经带栈载体，#479），got %v", recovered)
 	}
 	if !got.Panic || got.Err == nil {
 		t.Fatalf("静默下 panic 记录仍应产出：%+v", got)

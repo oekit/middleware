@@ -423,14 +423,21 @@ func cutBearerToken(header string) (string, bool) {
 
 // classifyVerifyError 分型 verifier 错误 → (HTTP 状态码, 是否校验后端故障)。
 //
-// 状态码面（#356 缺口③）优先于哨兵分型：错误链（errors.As 探测，%w 包装
-// 链中同样可探，与哨兵的 errors.Is 分型同构）上有实现 StatusCode() int 的
-// 错误时直接取其状态码——凭据格式非法类客户端错误（结构无效的 JWT/缺必需
-// claim）属请求问题，业务可表达 400 等，不必被 401/403 二分法吞掉语义：
-//   - 状态码 >= 500 同属校验后端故障（中#3）：IdP 不可用形态的自定义错误
+// 分型顺序（#480 修订）：
+//  1. 哨兵优先于 BizError：错误链同时含哨兵（ErrInvalidToken/ErrForbidden）
+//     与 *errors.BizError 时，认证语义的 401/403 不被业务码改写。pkg BizError
+//     自身实现 StatusCode() int（HTTPCode 权威直传），若状态码面先探测会让
+//     「BizError(HTTPCode=500) 包住 ErrInvalidToken」变成 500 后端故障——与本
+//     函数承诺的哨兵优先矛盾；
+//  2. 状态码面（#356 缺口③）：错误链（errors.As 探测，%w 包装链中同样可探）
+//     上有实现 StatusCode() int 的非 BizError 自定义错误时直接取其状态码——
+//     凭据格式非法类客户端错误（结构无效的 JWT/缺必需 claim）属请求问题，
+//     业务可表达 400 等，不必被 401/403 二分法吞掉语义；非 BizError 的自定义
+//     状态码错误仍优先于哨兵（#356 组合形态保持：状态码取面、文案取哨兵细节）：
+//     - 状态码 >= 500 同属校验后端故障（中#3）：IdP 不可用形态的自定义错误
 //     （如 503）此前一律 backendFault=false——响应体正确但零日志，
 //     TokenVerifier「后端故障 5xx + Error 日志」契约对状态码面失守；
-//   - 状态码 <= 0 = 错误未表达有效 HTTP 语义（pkg BizError HTTPCode=0 的
+//     - 状态码 <= 0 = 错误未表达有效 HTTP 语义（pkg BizError HTTPCode=0 的
 //     「未指定」契约：BizCode→HTTP 推导归 StatusMapper 这一运行时动态面，
 //     错误自身不背）→ 哨兵优先分型；未命中哨兵但错误链上是
 //     *errors.BizError 时，用 StatusMapper 从其 BizCode 推导（与
@@ -440,13 +447,27 @@ func cutBearerToken(header string) (string, bool) {
 //
 // 未命中（或状态码面未表达有效值、且无 BizError）按哨兵分型：
 // ErrInvalidToken → 401、ErrForbidden → 403、其他 → 500（校验后端故障），
-// 历史行为不变。哨兵优先于 BizError：错误链两者皆有时认证语义的 401/403
-// 不被业务码改写（#356 分型语义保持）。
+// 历史行为不变。
 func classifyVerifyError(err error) (status int, backendFault bool) {
+	var bizErr *ekiterrors.BizError
+	hasBizErr := errors.As(err, &bizErr) && bizErr != nil
+	if hasBizErr {
+		// 哨兵优先于 BizError：错误链两者皆有时 401/403 分型不被业务码改写（#480）。
+		switch {
+		case errors.Is(err, ErrInvalidToken):
+			return 401, false
+		case errors.Is(err, ErrForbidden):
+			return 403, false
+		}
+	}
 	var sc interface{ StatusCode() int }
 	if errors.As(err, &sc) {
-		if status := sc.StatusCode(); status > 0 {
-			return status, status >= 500
+		// 状态码面对 BizError 载体跳过（已在上方按哨兵优先判定；无哨兵时
+		// 落到下方 mapper 单源），只留给业务自定义错误（#356 缺口③）。
+		if _, isBiz := sc.(*ekiterrors.BizError); !isBiz {
+			if status := sc.StatusCode(); status > 0 {
+				return status, status >= 500
+			}
 		}
 	}
 	// 哨兵优先：401/403 分型不被错误链上并存的业务码改写。
@@ -456,10 +477,13 @@ func classifyVerifyError(err error) (status int, backendFault bool) {
 	case errors.Is(err, ErrForbidden):
 		return 403, false
 	}
-	// pkg BizError HTTPCode=0（未指定）：BizCode→HTTP 归 StatusMapper
-	// （与 Fail/writeBizError 单源）。mapper 输出非法按 500 后端故障。
-	var bizErr *ekiterrors.BizError
-	if errors.As(err, &bizErr) && bizErr != nil {
+	// pkg BizError：HTTPCode>0 时 StatusCode() 权威直传；HTTPCode=0（未指定）
+	// 时 BizCode→HTTP 归 StatusMapper（与 Fail/writeBizError 单源）。mapper
+	// 输出非法按 500 后端故障。
+	if hasBizErr {
+		if status := bizErr.StatusCode(); status > 0 {
+			return status, status >= 500
+		}
 		if status := getStatusMapper()(bizErr.BizCode); status >= 100 && status <= 599 {
 			return status, status >= 500
 		}
@@ -522,11 +546,12 @@ func writeUnauthorized(c *app.RequestContext) {
 
 // renderVerifyError 渲染 TokenVerifier 的错误响应（#356）。
 //
-// 状态码面（缺口③）在前：classifyVerifyError 先探 StatusCode() 窄接口、
-// 再落哨兵分型，未实现者保持 401/403/500 历史行为；>=500 的状态码同属
-// 校验后端故障（中#3——响应体正确之外必须保留 Error 日志），<=0 视为
-// 「未指定」落哨兵分型。本单点同供 SmartAuth 本地 JWT parse 失败路径复用
-// （低#8，与 BearerTokenAuth 三面同口径）。
+// 分型见 classifyVerifyError：哨兵优先于 BizError（#480）；非 BizError 的
+// 自定义 StatusCode() 窄接口错误按状态码面渲染（缺口③），否则落哨兵分型，
+// 未实现者保持 401/403/500 历史行为；>=500 的状态码同属校验后端故障
+// （中#3——响应体正确之外必须保留 Error 日志），<=0 视为「未指定」落哨兵
+// 分型。本单点同供 SmartAuth 本地 JWT parse 失败路径复用（低#8，与
+// BearerTokenAuth 三面同口径）。
 //
 // 文案面（缺口①）：命中哨兵的错误透传 %w 包装的细节文本（剥哨兵自身消息，
 // 纯 sentinel 回退恒定文案）；未命中哨兵的错误只用状态码对应的标准文案，
@@ -719,6 +744,10 @@ func BearerTokenAuth(opts ...BearerTokenOption) app.HandlerFunc {
 		if cfg.Authorizer != nil {
 			allowed, err := cfg.Authorizer.Authorize(ctx, c, sub)
 			if err != nil {
+				// 鉴权后端故障（5xx）：观测口径对齐 SmartAuth 的 authorizer error
+				// 与同文件 verifier 5xx——必须留 Error 日志，否则 500 计数上涨
+				// 但服务端零痕迹无法归因（#485）。
+				authLog.CtxError(ctx, "authorizer error", "path", path, logx.ErrKey, err)
 				ErrorResp(c, 500, "authorization error")
 				return
 			}

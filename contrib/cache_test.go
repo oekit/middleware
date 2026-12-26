@@ -282,12 +282,14 @@ func TestCache_SkipsAuthenticatedRequests(t *testing.T) {
 		t.Fatalf("cookie-only requests must not touch store, got keys %v", store.Keys())
 	}
 
-	// 无凭证请求两次：第二次命中缓存（count 不再增长）
+	// 无凭证请求两次：handler 写 Set-Cookie（会话引导形态）⇒ 响应侧守卫拒绝
+	// 写入缓存（#483），两次都真正执行 handler（旧行为是种下会话被缓存、后续
+	// 匿名请求全员重放同一 Set-Cookie）。count 从 2 增到 4。
 	for i := 0; i < 2; i++ {
 		ut.PerformRequest(h.Engine, "GET", "/private", nil)
 	}
-	if count != 3 {
-		t.Fatalf("anonymous requests should use cache: handler ran %d times, want 3", count)
+	if count != 4 {
+		t.Fatalf("anonymous requests with Set-Cookie response must not be cached (#483): handler ran %d times, want 4", count)
 	}
 }
 

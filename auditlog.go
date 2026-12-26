@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -534,10 +535,13 @@ func AuditLogMiddleware(opts ...AuditLogOption) app.HandlerFunc {
 			defer func() {
 				if r := recover(); r != nil {
 					panicked = true
+					stack := debug.Stack() // 紧跟 recover 采集原始栈（#479）
 					// panic 恢复点事件：Status 按 Recovery 缺省 500 记
-					// （对齐 accesslog #20），产出后按原值重抛。
+					// （对齐 accesslog #20），产出后按原值带栈重抛
+					// （chainmw.RepanicWithStack，#479：外层 Recovery 的
+					// 日志/上报仍含 panic 原发 handler 帧）。
 					cfg.emit(ctx, auditEventOf(ctx, c, cfg, start, 500, true))
-					panic(r)
+					chainmw.RepanicWithStack(r, stack)
 				}
 			}()
 			c.Next(ctx)

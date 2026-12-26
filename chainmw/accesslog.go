@@ -20,6 +20,7 @@ package chainmw
 import (
 	"context"
 	"fmt"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -209,15 +210,17 @@ func AccessLog(opts ...AccessLogOption) chain.Middleware {
 
 			start := time.Now()
 			var (
-				resp     any
-				err      error
-				panicked bool
-				panicVal any
+				resp       any
+				err        error
+				panicked   bool
+				panicVal   any
+				panicStack []byte
 			)
 			func() {
 				defer func() {
 					if r := recover(); r != nil {
 						panicked, panicVal = true, r
+						panicStack = debug.Stack() // 紧跟 recover 采集原始栈（#479）
 						err = fmt.Errorf("panic: %v", r)
 					}
 				}()
@@ -246,7 +249,7 @@ func AccessLog(opts ...AccessLogOption) chain.Middleware {
 				runSink(ctx, logger, sink, req, rec, cfg.silent)
 			}
 			if panicked {
-				panic(panicVal) // 记录已产出，按原值重抛交外层 Recovery
+				RepanicWithStack(panicVal, panicStack) // 记录已产出，带原始栈按原值重抛交外层 Recovery（#479）
 			}
 			return resp, err
 		}
