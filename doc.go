@@ -138,8 +138,11 @@
 //
 // DefaultMiddleware 面向「响应契约统一、由中间件包装」的服务。如果你的响应体由
 // 各 handler 自己构造（与既有 API 对齐、自定义字段名、null 字段整个不出现等），
-// 不要让中间件接管响应——ResponseMiddleware 对顶层无 "code" 的裸 JSON 会包壳
-// （顶层已含 "code" 的原样放行），没必要押在这条启发式判定上：
+// 不要让中间件接管响应——v0.34.1 起 ResponseMiddleware 不再嗅探顶层 "code"
+// 字段：裸 JSON 即使顶层已含 "code" 也会被重新包壳（显式写出统一信封的
+// SuccessResp/ErrorResp/Fail 除外）。需要原样输出时用两个显式逃生舱：
+// SkipResponseWrap（handler 级单响应）或 WithSkipPaths/WithSkipPrefixes（路由级），
+// 或直接关闭响应包装：
 //
 //	// 一键：TraceID → Recovery → AccessLog，响应构造权完全留在 handler
 //	h.Use(mw.DefaultMiddleware(mw.StackConfig{DisableResponseWrap: true})...)

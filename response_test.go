@@ -45,19 +45,33 @@ func TestResponseMiddleware_WrapNonCodeResponse(t *testing.T) {
 	assert.DeepEqual(t, "test123", result.TraceID)
 }
 
-func TestResponseMiddleware_SkipExistingCode(t *testing.T) {
-	body := []byte(`{"code":0,"data":null,"message":"ok"}`)
-	var rawData any
-	_ = json.Unmarshal(body, &rawData)
+// TestResponseMiddleware_ExistingCodeFieldIsWrapped 钉住 v0.34.1 的显式标记
+// 契约：ResponseMiddleware 不再嗅探顶层 "code" 字段，裸 JSON 即使顶层已含
+// code 也会被统一包壳（旧测试仅解析样本、未调用中间件，无法暴露差异）。
+// 需要原样输出请用显式逃生舱：SkipResponseWrap / WithSkipPaths / WithSkipPrefixes。
+func TestResponseMiddleware_ExistingCodeFieldIsWrapped(t *testing.T) {
+	c := app.NewContext(128)
+	c.Request.SetRequestURI("/test")
+	c.Response.SetStatusCode(consts.StatusOK)
+	c.Response.Header.Set("Content-Type", "application/json")
+	raw := `{"code":0,"data":null,"message":"ok"}`
+	c.Response.SetBody([]byte(raw))
 
-	m, ok := rawData.(map[string]any)
-	if !ok {
-		t.Fatal("expected map")
+	ResponseMiddleware()(context.Background(), c)
+
+	var got struct {
+		Code int             `json:"code"`
+		Data json.RawMessage `json:"data"`
 	}
-	if _, has := m["code"]; !has {
-		t.Error("expected code field to exist")
+	if err := json.Unmarshal(c.Response.Body(), &got); err != nil {
+		t.Fatalf("response body not valid JSON envelope: %s (%v)", c.Response.Body(), err)
 	}
-	// Should NOT wrap when code exists
+	if got.Code != 0 {
+		t.Fatalf("envelope code = %d, want 0", got.Code)
+	}
+	if string(got.Data) != raw {
+		t.Fatalf("envelope data = %s, want raw payload %s wrapped as data (no sniffing)", got.Data, raw)
+	}
 }
 
 func TestErrorResp(t *testing.T) {

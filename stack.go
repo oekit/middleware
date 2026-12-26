@@ -33,8 +33,10 @@ type StackConfig struct {
 	//
 	// 适用：响应由各 handler 自己构造、与既有 API 契约对齐（如 {code,msg,data}
 	// 自定义字段名、null 字段整个不出现等），不希望任何中间件接管响应构造。
-	// 不设时裸 JSON（顶层无 "code" 字段）会被包成 {code,data,message,trace_id}；
-	// 顶层已含 "code" 的响应本来就原样放行，见 ResponseMiddleware 文档。
+	// 不设时裸 JSON（无论顶层是否含 "code" 字段——v0.34.1 起不做 JSON 内容
+	// 嗅探）会被包成 {code,data,message,trace_id}；需要原样输出请改用本开关，
+	// 或 SkipResponseWrap（handler 级）/ WithSkipPaths / WithSkipPrefixes
+	// （路由级），见 ResponseMiddleware 文档。
 	DisableResponseWrap bool
 
 	// AccessLogOptions 透传给栈内 AccessLogMiddleware 的额外选项（追加在

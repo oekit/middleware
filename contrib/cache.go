@@ -138,6 +138,13 @@ func WithCacheIdentityHeaders(names ...string) CacheOption {
 //  2. 无任何可哈希身份维度(无 Authorization 且无身份头)而仅带 Cookie 的
 //     请求直接放行不缓存——cookie 会话没有稳定可哈希的身份头,缓存重放
 //     Set-Cookie 的风险仍在。
+//  3. 响应侧守卫（#483）：匿名请求（无可哈希身份维度）的响应含 Set-Cookie
+//     时不写入缓存（首访种会话的 Set-Cookie 不会被缓存回放给后续匿名请求）；
+//     任何响应的 Cache-Control 含 no-store/private 时同样不写缓存。已带稳定
+//     身份的请求按身份哈希 key 隔离，原有缓存/重放语义不变。
+//  4. 命中重放保真（#484）：缓存命中回放时多值响应头（多条 Set-Cookie /
+//     X-Multi 等）经快照按 Add 逐值还原——上游 replyWithCache 逐值 Set 会让
+//     同名多值只剩最后一个；命中与未命中响应保持等价。
 //
 // 认证接口仍**强烈建议**经 WithCacheStrategyByRequest 自定义含业务身份
 // (用户 ID 等)的 CacheKey:对身份头做哈希只保证「不跨身份共享」,不保证
@@ -172,15 +179,19 @@ func Cache(opts ...CacheOption) app.HandlerFunc {
 	o := resolveCacheOptions(opts)
 	mw := buildCache(o)
 	if o.strategy != nil {
-		// 业务显式接管缓存判定：方法过滤/凭证守卫由业务负责。
-		return mw
+		// 业务显式接管缓存判定：方法过滤/凭证守卫由业务负责；命中重放的
+		// 多值响应头恢复（#484）仍由包装层兜住。
+		return func(ctx context.Context, c *app.RequestContext) {
+			mw(ctx, c)
+			restoreCacheReplyHeaders(c)
+		}
 	}
 	return func(ctx context.Context, c *app.RequestContext) {
 		if string(c.Method()) != http.MethodGet {
 			c.Next(ctx)
 			return
 		}
-		// 会话泄露防护（middleware#106，middleware#142 扩展，两道防线组合）：
+		// 会话泄露防护（middleware#106，middleware#142 扩展，防线组合）：
 		// 1) 带 Authorization 头或身份头（X-Auth-*，trusted-gateway 形态）
 		//    的请求照常缓存，但默认 key 已并入对应身份的 SHA-256 短哈希
 		//    （defaultCacheStrategy）——同 URI 不同凭证/不同网关用户
@@ -188,13 +199,20 @@ func Cache(opts ...CacheOption) app.HandlerFunc {
 		// 2) 无任何可哈希身份维度（无 Authorization 且无身份头）而仅带
 		//    Cookie 的请求直接放行不缓存——cookie 会话没有稳定可哈希的
 		//    身份头，缓存重放 Set-Cookie 的风险仍在（认证接口建议自定义
-		//    含身份的 CacheKey，见 Cache godoc 的身份维度说明）。
-		if !hasStableCacheIdentity(c, o.identityHeaders) &&
-			len(c.Request.Header.Peek("Cookie")) > 0 {
+		//    含身份的 CacheKey，见 Cache godoc 的身份维度说明）；
+		// 3) 响应侧守卫（#483）：匿名请求首访若响应种 Set-Cookie（如会话
+		//    引导端点），store 守卫拒绝写入——否则后续所有匿名请求会命中
+		//    同一条目重放他人的会话 cookie。匿名标记经 context 传给 store。
+		hasIdentity := hasStableCacheIdentity(c, o.identityHeaders)
+		if !hasIdentity && len(c.Request.Header.Peek("Cookie")) > 0 {
 			c.Next(ctx)
 			return
 		}
+		if !hasIdentity {
+			ctx = context.WithValue(ctx, cacheAnonymousKey{}, true)
+		}
 		mw(ctx, c)
+		restoreCacheReplyHeaders(c)
 	}
 }
 
@@ -217,6 +235,100 @@ func resolveCacheOptions(opts []CacheOption) cacheOptions {
 	return o
 }
 
+// cacheAnonymousKey 是 context 键：标记当前请求无任何可哈希身份维度
+// （#483 响应侧守卫）。匿名且响应含 Set-Cookie 时 store 守卫拒绝写入。
+type cacheAnonymousKey struct{}
+
+// cacheReplyHeadersKey 是 RequestContext kv 键：缓存命中回放前暂存完整响应
+// 头快照（#484），回放后按 Add 逐值还原多值头。
+const cacheReplyHeadersKey = "oekit_cache_reply_headers"
+
+// cacheStoreGuard 包装底层 CacheStore，在 Set 边界落实响应侧缓存守卫（#483）：
+//   - 匿名请求（context 带 cacheAnonymousKey）的响应含 Set-Cookie ⇒ 不写缓存
+//     （首访种会话的 Set-Cookie 不得被后续匿名请求重放）；
+//   - 任何响应的 Cache-Control 含 no-store / private ⇒ 不写缓存（尊重源站
+//     缓存语义）。
+//
+// 已带稳定身份的请求（Authorization/X-Auth-*）按身份哈希 key 隔离，仍可
+// 缓存并重放 Set-Cookie（既有语义保留）。
+type cacheStoreGuard struct {
+	inner persist.CacheStore
+}
+
+func (s *cacheStoreGuard) Get(ctx context.Context, key string, value any) error {
+	return s.inner.Get(ctx, key, value)
+}
+
+func (s *cacheStoreGuard) Set(ctx context.Context, key string, value any, expiration time.Duration) error {
+	if resp, ok := value.(*cache.ResponseCache); ok && resp != nil && skipCacheStore(ctx, resp) {
+		return nil
+	}
+	return s.inner.Set(ctx, key, value, expiration)
+}
+
+func (s *cacheStoreGuard) Delete(ctx context.Context, key string) error {
+	return s.inner.Delete(ctx, key)
+}
+
+// skipCacheStore 判定本次响应是否拒绝写入缓存（#483）。
+func skipCacheStore(ctx context.Context, resp *cache.ResponseCache) bool {
+	if anonymous, _ := ctx.Value(cacheAnonymousKey{}).(bool); anonymous &&
+		len(resp.Header.Values("Set-Cookie")) > 0 {
+		return true
+	}
+	for _, v := range resp.Header.Values("Cache-Control") {
+		for _, directive := range strings.Split(v, ",") {
+			token := strings.ToLower(strings.TrimSpace(directive))
+			if i := strings.IndexByte(token, '='); i >= 0 {
+				token = strings.TrimSpace(token[:i])
+			}
+			if token == "no-store" || token == "private" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// snapshotCacheReplyHeaders 在命中回放前深拷贝 respCache.Header 存入
+// RequestContext（#484）：上游 replyWithCache 对每个值调用 Header.Set，
+// 同名多值头（Set-Cookie/X-Multi 等）只剩最后一个。快照供回放后按 Add
+// 逐值还原。
+func snapshotCacheReplyHeaders(c *app.RequestContext, resp *cache.ResponseCache) {
+	if c == nil || resp == nil || len(resp.Header) == 0 {
+		return
+	}
+	snap := make(http.Header, len(resp.Header))
+	for k, vals := range resp.Header {
+		snap[k] = append([]string(nil), vals...)
+	}
+	c.Set(cacheReplyHeadersKey, snap)
+}
+
+// restoreCacheReplyHeaders 在缓存命中回放结束后按快照逐值还原响应头（#484）：
+// Del 后对每个值 Add——多值响应头（多条 Set-Cookie / X-Multi）与未命中
+// 响应等价。非命中路径无快照，no-op。
+func restoreCacheReplyHeaders(c *app.RequestContext) {
+	if c == nil {
+		return
+	}
+	v, ok := c.Get(cacheReplyHeadersKey)
+	if !ok {
+		return
+	}
+	snap, ok := v.(http.Header)
+	if !ok || snap == nil {
+		return
+	}
+	hdr := &c.Response.Header
+	for k, vals := range snap {
+		hdr.Del(k)
+		for _, val := range vals {
+			hdr.Add(k, val)
+		}
+	}
+}
+
 // buildCache 按已解析配置构造上游 cache 中间件（无全局状态，#300）。
 func buildCache(o cacheOptions) app.HandlerFunc {
 	// 默认 store: memory（per-call，互不共享）
@@ -224,6 +336,8 @@ func buildCache(o cacheOptions) app.HandlerFunc {
 	if store == nil {
 		store = persist.NewMemoryStore(o.expiration)
 	}
+	// 响应侧缓存守卫（#483）：包在用户注入/默认 store 外层。
+	store = &cacheStoreGuard{inner: store}
 	// 构造 hertz-contrib/cache options
 	cOpts := []cache.Option{
 		cache.WithPrefixKey(o.prefix),
@@ -246,9 +360,14 @@ func buildCache(o cacheOptions) app.HandlerFunc {
 	if o.onShareSngl != nil {
 		cOpts = append(cOpts, cache.WithOnShareSingleFlight(o.onShareSngl))
 	}
-	if o.beforeReply != nil {
-		cOpts = append(cOpts, cache.WithBeforeReplyWithCache(o.beforeReply))
-	}
+	// 命中回放前：先跑用户回调（可改 respCache.Header），再深拷贝完整头快照
+	// （#484），回放结束后由 restoreCacheReplyHeaders 按 Add 逐值还原。
+	cOpts = append(cOpts, cache.WithBeforeReplyWithCache(func(c *app.RequestContext, resp *cache.ResponseCache) {
+		if o.beforeReply != nil {
+			o.beforeReply(c, resp)
+		}
+		snapshotCacheReplyHeaders(c, resp)
+	}))
 	return cache.NewCache(store, o.expiration, cOpts...)
 }
 

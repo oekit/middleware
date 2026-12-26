@@ -3,6 +3,7 @@ package mw
 import (
 	"context"
 	"encoding/json"
+	"mime"
 	"strings"
 	"sync/atomic"
 
@@ -70,8 +71,12 @@ func ResponseMiddleware(opts ...ResponseOption) app.HandlerFunc {
 			return
 		}
 
-		ct := string(c.Response.Header.ContentType())
-		if !strings.Contains(ct, "application/json") {
+		// 媒体类型按 RFC 9110 大小写不敏感：用 mime.ParseMediaType 解析后
+		// 精确比较（去掉参数后），而非区分大小写的子串匹配——修复
+		// `Application/JSON` 漏包与 `application/json-seq` /
+		// `application/json-patch+json` 等格式被误包（#477）。
+		mediaType, _, err := mime.ParseMediaType(string(c.Response.Header.ContentType()))
+		if err != nil || !strings.EqualFold(mediaType, "application/json") {
 			return
 		}
 
@@ -280,6 +285,9 @@ func ErrorResp(c *app.RequestContext, code int, message string) {
 //     状态码会被 Hertz 按异常处理（header.go 打 Warn 后仍写入非法值），
 //     网关/客户端可能整条丢弃或误判；错误响应自身必须始终是合法 HTTP 语义
 //   - data 为随错误返回的业务载荷（202 业务态场景；Fail 传 nil）
+//   - BizCode 为 0 是成功信封的约定（Response.Code 0=成功）：错误路径收到
+//     BizCode=0 时经 StatusMapper 会推出 HTTP 200 + code 0 的「成功形态」，
+//     故归一为 500（body code 与 HTTP 状态同步归一），并打 Warn 留信号（#476）
 //
 // bizErr 为 nil（typed-nil 防御，#95）时按 500 处理——直接解引用
 // bizErr.HTTPCode 会让错误出口自身 panic，被 Recovery 兜住后原始错误信息全丢。
@@ -288,9 +296,21 @@ func writeBizError(c *app.RequestContext, bizErr *errors.BizError, data any) {
 		ErrorResp(c, 500, "internal server error")
 		return
 	}
+	bizCode := bizErr.BizCode
+	zeroBizCode := bizCode == 0
+	if zeroBizCode {
+		// code=0 明确约定为成功；错误出口不能产出 HTTP 200 + code 0 的成功
+		// 信封（客户端/监控会当成成功请求）。业务码非法时归一为 500。#476
+		responseLog.Warn("biz error has zero biz code (reserved for success), normalized to 500",
+			"http_code", bizErr.HTTPCode, "message", bizErr.Message)
+		bizCode = 500
+	}
 	httpCode := bizErr.HTTPCode
 	if httpCode == 0 {
-		httpCode = getStatusMapper()(bizErr.BizCode)
+		httpCode = getStatusMapper()(bizCode)
+	}
+	if zeroBizCode {
+		httpCode = 500
 	}
 	if httpCode < 100 || httpCode > 599 {
 		responseLog.Warn("biz error has invalid http status code, normalized to 500",
@@ -299,7 +319,7 @@ func writeBizError(c *app.RequestContext, bizErr *errors.BizError, data any) {
 	}
 	markEnvelopeWritten(c)
 	c.JSON(httpCode, Response{
-		Code: bizErr.BizCode, Data: data, Message: bizErr.Message, TraceID: hmw.FromRequestContext(c),
+		Code: bizCode, Data: data, Message: bizErr.Message, TraceID: hmw.FromRequestContext(c),
 	})
 	c.Abort()
 }

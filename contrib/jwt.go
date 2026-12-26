@@ -123,9 +123,13 @@ func WithJWTAlgorithm(alg string) JWTOption {
 	return func(o *jwtOptions) { o.algorithm = alg }
 }
 
-// WithJWTTimeout 设置 token 有效期,默认 1 小时。
+// WithJWTTimeout 设置 token 有效期,默认 1 小时（传 0 = 未设置，回落默认值）。
 // 对 JWTGenerateToken 生效:未显式传 exp 的 claims 会注入 exp=now+timeout
 // (hertz-contrib/jwt 中间件要求 token 必须带 exp,缺失返回 400)。
+//
+// 负值构造期 fail-fast（#481）：JWTAuth 构造时 panic——负有效期会让
+// JWTGenerateToken 签出 exp 已在过去的 token（一出生就过期、全员不可用），
+// 属于构造期可判的误配，不允许签发面无声产出死 token。
 func WithJWTTimeout(d time.Duration) JWTOption {
 	return func(o *jwtOptions) { o.timeout = d }
 }
@@ -269,6 +273,11 @@ func newJWTOptions(opts ...JWTOption) *jwtOptions {
 	if o.algorithm == "" {
 		o.algorithm = defaultJWTAlgorithm
 	}
+	if o.timeout < 0 {
+		// 负有效期构造期 fail-fast（#481）：零值 = 未设置走默认值；负值属于
+		// 误配（签发面会产出 exp 已在过去的死 token），必须在构造期炸响。
+		panic(fmt.Sprintf("contrib.JWTAuth: timeout must be positive, got %s (check WithJWTTimeout)", o.timeout))
+	}
 	if o.timeout == 0 {
 		o.timeout = defaultJWTTimeout
 	}
@@ -288,6 +297,11 @@ func newJWTOptions(opts ...JWTOption) *jwtOptions {
 func buildJWTRuntime(o *jwtOptions) *jwtRuntime {
 	if len(o.secret) == 0 {
 		return &jwtRuntime{err: ErrJWTSecretRequired}
+	}
+	if o.timeout < 0 {
+		// 防御性校验（JWTAuth 的 newJWTOptions 已 panic，#481）：直接调用
+		// buildJWTRuntime 的路径同样不得接受负有效期。
+		return &jwtRuntime{err: fmt.Errorf("%w: %s", ErrJWTBadTimeout, o.timeout)}
 	}
 	switch o.algorithm {
 	case "HS256", "HS384", "HS512":
@@ -384,6 +398,13 @@ func JWTParse(tokenString string) (jwt.MapClaims, error) {
 	if !ok {
 		return nil, ErrJWTBadClaims
 	}
+	// 与 JWTAuth 中间件同口径（hertz-contrib/jwt middlewareImpl）：token 必须
+	// 带 exp，缺失回 ErrMissingExpField（#482）。golang-jwt v4 只在 exp 存在
+	// 时才校验过期，不补这一道会让手动预校验出口接受永不过期的 token，与
+	// 中间件路径裁决相反。
+	if exp, exists := claims["exp"]; !exists || exp == nil {
+		return nil, jwthertz.ErrMissingExpField
+	}
 	return claims, nil
 }
 
@@ -405,4 +426,7 @@ const (
 	ErrJWTBadClaims jwtError = "ekit jwt: bad claims type (expected jwt.MapClaims)"
 	// ErrJWTBadAlgorithm 签名算法不可用（仅支持 HS256/HS384/HS512，#185）。
 	ErrJWTBadAlgorithm jwtError = "ekit jwt: invalid signing algorithm (check WithJWTAlgorithm)"
+	// ErrJWTBadTimeout 有效期非法（负值；JWTAuth 构造期已 panic，#481，
+	// buildJWTRuntime 直接调用路径返回本错误）。
+	ErrJWTBadTimeout jwtError = "ekit jwt: timeout must be positive (check WithJWTTimeout)"
 )

@@ -2,9 +2,11 @@ package mw
 
 import (
 	"context"
+	"runtime/debug"
 
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/oekit/concurrency/shedding"
+	"github.com/oekit/middleware/chainmw"
 	ekiterrors "github.com/oekit/pkg/errors"
 )
 
@@ -116,12 +118,13 @@ func SheddingMiddleware(opts ...SheddingOption) app.HandlerFunc {
 		}
 		defer func() {
 			if r := recover(); r != nil {
-				// handler panic：按失败回填后原样再抛。panic 值透传给外层
-				// Recovery（注意：re-panic 后外层 recover 到的堆栈不含
-				// handler 原始帧；Recovery 注册在本中间件之内时本 defer
-				// 的 recover 读到 nil，按下方状态码分类同样 Fail）。
+				// handler panic：按失败回填后按原值带栈重抛（chainmw.Repanic，
+				// #479：原始 panic 栈随载体交给外层 Recovery，不再被 re-panic
+				// 重置）。Recovery 注册在本中间件之内时本 defer 的 recover
+				// 读到 nil，按下方状态码分类同样 Fail。
+				stack := debug.Stack() // 紧跟 recover 采集原始栈（#479）
 				promise.Fail()
-				panic(r)
+				chainmw.RepanicWithStack(r, stack)
 			}
 			if c.Response.StatusCode() >= 500 {
 				promise.Fail()
