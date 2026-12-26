@@ -1,5 +1,11 @@
 
 
+## [v0.34.2] — 2026-12-26
+
+- 修复统一响应与认证边界缺陷：Fail 不再把 BizCode=0 渲染成成功信封，ResponseMiddleware 正确解析 Content-Type 媒体类型；AccessLog/AuditLog/Shedding 带原始栈重抛；JWT 拒绝负有效期与无 exp token；缓存层阻止匿名 Set-Cookie 会话回放并保留多值响应头（#476 #477 #478 #479 #480 #481 #482 #483 #484 #485 #486）
+
+关联问题单：middleware#476、middleware#477、middleware#478、middleware#479、middleware#480、middleware#481、middleware#482、middleware#483、middleware#484、middleware#485、middleware#486。
+
 ## [v0.34.1] — 2026-12-23
 
 - fix(auditlog): BufferedSink.Sink 释放读锁后再调用 drop/OnDrop，避免回调重入 Close/Sink 死锁
