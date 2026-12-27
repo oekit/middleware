@@ -159,8 +159,8 @@ func WithJWTSkipFunc(fn func(path string) bool) JWTOption {
 // 业务使用:
 //
 //	h.Use(contrib.JWTAuth(
-//	    mw.WithJWTSecret([]byte("my-secret-key-at-least-32-bytes-long-for-HS256")),
-//	    mw.WithJWTSkipPaths("/healthz", "/login"),
+//	    contrib.WithJWTSecret([]byte("my-secret-key-at-least-32-bytes-long-for-HS256")),
+//	    contrib.WithJWTSkipPaths("/healthz", "/login"),
 //	))
 //
 // ⚠️ 实例私有验签（#139）:每次 JWTAuth 调用用**本次传入的 options** 构造

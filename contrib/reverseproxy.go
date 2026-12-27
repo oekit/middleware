@@ -10,7 +10,7 @@ import (
 )
 
 // ReverseProxy 是 hertz-contrib/reverseproxy ReverseProxy 的 type alias,
-// 业务用 mw.ReverseProxy 直接拿上游结构体类型做高级定制(自定义
+// 业务用 contrib.ReverseProxy 直接拿上游结构体类型做高级定制(自定义
 // Director / Transport / ErrorHandler 等)。
 //
 // 官方依据:https://github.com/hertz-contrib/reverseproxy
@@ -24,7 +24,7 @@ type ReverseProxy = hertzreverseproxy.ReverseProxy
 //
 // 用法:
 //
-//	rp, _ := mw.NewSingleHostReverseProxy("http://internal-service:8080")
+//	rp, _ := contrib.NewSingleHostReverseProxy("http://internal-service:8080")
 //	h.NoRoute(func(c context.Context, ctx *app.RequestContext) {
 //	    rp.ServeHTTP(c, ctx)
 //	})

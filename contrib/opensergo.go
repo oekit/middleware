@@ -19,10 +19,10 @@ import (
 // 用法:
 //
 //	h.Use(contrib.SentinelServerMiddleware(
-//	    mw.WithSentinelServerResourceExtractor(func(ctx context.Context, c *app.RequestContext) string {
+//	    contrib.WithSentinelServerResourceExtractor(func(ctx context.Context, c *app.RequestContext) string {
 //	        return string(c.Path())  // 按 URL path 限流
 //	    }),
-//	    mw.WithSentinelServerBlockFallback(func(ctx context.Context, c *app.RequestContext) {
+//	    contrib.WithSentinelServerBlockFallback(func(ctx context.Context, c *app.RequestContext) {
 //	        c.AbortWithStatus(429)
 //	    }),
 //	))

@@ -18,7 +18,7 @@ type Accounts = hertzbasicauth.Accounts
 //
 // 用法:
 //
-//	h.Use(contrib.BasicAuth(mw.Accounts{
+//	h.Use(contrib.BasicAuth(contrib.Accounts{
 //	    "alice": "secret",
 //	    "admin": "stronger",
 //	}))
