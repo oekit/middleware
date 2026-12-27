@@ -397,8 +397,8 @@ github.com/oekit/core/transport/hertzbridge v0.1.2 h1:9qo6NbG8ojKuu/U+p1gy5L61ia
 github.com/oekit/core/transport/hertzbridge v0.1.2/go.mod h1:UFAYVxIdbkNPds83vlHBYTNwroGZntw7y5G4DyD9i+c=
 github.com/oekit/logx v0.19.2 h1:oVMQYEq8J2qxj469Eg5Xc6NXxRJGYiIHhJkrFgJkDrQ=
 github.com/oekit/logx v0.19.2/go.mod h1:aIxiaegg9jzyvXhGXNcjq7ljAdVC2ERUCHqGN+thui0=
-github.com/oekit/metrics v0.8.1 h1:A5ZEqS6u2uMDUwufz46UoUsvgqOS60UEQHX0hTcn6gM=
-github.com/oekit/metrics v0.8.1/go.mod h1:tSvtDJNwnphlpVzm1fcFExieheZpdH+mMt6cvQbRKdU=
+github.com/oekit/metrics v0.8.2 h1:S/orC5zHK4ss2164tw/dgRTYS8Yws4CZo71s0ihUHws=
+github.com/oekit/metrics v0.8.2/go.mod h1:wbWyiiSGqxd42DSQ2aXcCvhvzaRYMQmqabGAU1osI8M=
 github.com/oekit/pkg v0.93.1 h1:dTX9cJYFAJ79j+qTpLWOumlRjg8CSmAgkMdHcPT/8Yg=
 github.com/oekit/pkg v0.93.1/go.mod h1:Cr6sJpBX2a0gAIgLa32+NY69h/UZtuN6L1ZdXtP9upo=
 github.com/oekit/registry v0.12.2 h1:U2Nh1NFp56iS2QhpJOqugCxn9nD9JLWOy4t4B9Xfixk=
