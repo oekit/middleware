@@ -442,8 +442,18 @@ func RateLimitMiddleware(opts ...RateLimitOption) app.HandlerFunc {
 	cfg := newRateLimitOptions(opts...)
 	// 动态配额模式（#396）：配额由 WithRateLimitRateFunc 逐请求解析，不要求
 	// WithRateLimit——固定配额的 Rate/Burst 在此模式下只是占位。
-	if cfg.RateFunc == nil && (cfg.Rate <= 0 || cfg.Burst <= 0) {
-		panic("mw.RateLimitMiddleware: rate/burst not configured, call WithRateLimit(rate, burst) first")
+	if cfg.RateFunc == nil {
+		// NaN 速率必须在构造期 panic：`cfg.Rate <= 0` 对 NaN 恒 false 会漏过
+		// 下方校验，随后工厂兜底分支的 `cfg.Rate > 0` 对 NaN 同样恒 false ⇒
+		// 静默落成 NewTokenBucket(0, 1)（0 在 concurrency 语义里是「不限速」）
+		// ⇒ 限流被无声降级为全放行（fail-open）。与 concurrency#291「NaN rps
+		// 构造期 panic」的纪律对齐。
+		if math.IsNaN(float64(cfg.Rate)) {
+			panic("mw.RateLimitMiddleware: rate must not be NaN, call WithRateLimit(rate, burst) with a finite rate")
+		}
+		if cfg.Rate <= 0 || cfg.Burst <= 0 {
+			panic("mw.RateLimitMiddleware: rate/burst not configured, call WithRateLimit(rate, burst) first")
+		}
 	}
 
 	// 容量护栏（#404/#453）：maxEntries 透传给 keyed 的 WithMaxEntries——未
