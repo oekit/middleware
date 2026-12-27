@@ -63,7 +63,7 @@ func WithCSRFKeyLookUp(lookup string) CSRFOption {
 //
 // 用法:
 //
-//	h.Use(contrib.CSRFMiddleware(mw.WithCSRFSecret("your-32-byte-random-secret")))
+//	h.Use(contrib.CSRFMiddleware(contrib.WithCSRFSecret("your-32-byte-random-secret")))
 //
 // 在 handler 中读取 token 透传给前端:
 //

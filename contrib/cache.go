@@ -158,14 +158,14 @@ func WithCacheIdentityHeaders(names ...string) CacheOption {
 //
 //	// 自定义 5 分钟 + key 前缀
 //	h.Use(contrib.Cache(
-//	    mw.WithCacheExpiration(5*time.Minute),
-//	    mw.WithCachePrefix("my-svc"),
+//	    contrib.WithCacheExpiration(5*time.Minute),
+//	    contrib.WithCachePrefix("my-svc"),
 //	))
 //
 //	// Redis 分布式缓存
 //	h.Use(contrib.Cache(
-//	    mw.WithCacheStore(persist.NewRedisStore(redisClient)),
-//	    mw.WithCacheExpiration(10*time.Minute),
+//	    contrib.WithCacheStore(persist.NewRedisStore(redisClient)),
+//	    contrib.WithCacheExpiration(10*time.Minute),
 //	))
 //
 // # 实例隔离（#300）

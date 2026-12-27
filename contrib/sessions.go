@@ -30,7 +30,7 @@ type SessionOptions = hertzcontribsessions.Options
 //	store := cookie.NewStore([]byte("secret"))
 //	h.Use(contrib.Sessions("mysession", store))
 //	h.GET("/hello", func(ctx context.Context, c *app.RequestContext) {
-//	    s := mw.DefaultSession(c)
+//	    s := contrib.DefaultSession(c)
 //	    s.Set("hello", "world")
 //	    s.Save()
 //	    c.JSON(200, utils.H{"hello": s.Get("hello")})

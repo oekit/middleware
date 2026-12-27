@@ -7,7 +7,7 @@ import (
 
 // Loadbalancer 是 hertz 客户端 loadbalance.Loadbalancer 的 type alias
 // (注意:不是 kitex 的 loadbalance.Loadbalancer,接口不通用)。
-// ekit 业务用 mw.Loadbalancer 直接拿上游接口。
+// ekit 业务用 contrib.Loadbalancer 直接拿上游接口。
 //
 // 官方依据:https://github.com/hertz-contrib/loadbalance (v0.1.0)
 //

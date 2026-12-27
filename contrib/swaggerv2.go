@@ -28,12 +28,12 @@ import (
 //	import (
 //	    _ "github.com/go-project-name/docs" // 4a. import 生成的 docs 包
 //	    httpSwagger "github.com/swaggo/http-swagger"
-//	    mw "github.com/oekit/middleware"
+//	    contrib "github.com/oekit/middleware/contrib"
 //	    "github.com/swaggo/files"
 //	)
 //
 //	// 4b. 注册 swagger UI 路由(用本包提供的 helper,1 行挂载)
-//	h.GET("/swagger/*any", mw.SwaggerV2WithPrefix(
+//	h.GET("/swagger/*any", contrib.SwaggerV2WithPrefix(
 //	    "/swagger", "/swagger/doc.json", httpSwagger.DeepLinking(true)))
 //
 //	// 4c. 提供 swagger UI 静态资源(从 swaggo/files 复制到 ./swagger-ui 目录
@@ -70,7 +70,7 @@ func wrapSwaggerHandler(h http.HandlerFunc) app.HandlerFunc {
 //
 // 挂载示例:
 //
-//	h.GET("/swagger/*any", mw.SwaggerV2WithPrefix(
+//	h.GET("/swagger/*any", contrib.SwaggerV2WithPrefix(
 //	    "/swagger", "/swagger/doc.json", httpSwagger.DeepLinking(true)))
 func SwaggerV2WithPrefix(prefix, specURL string, opts ...func(*httpSwagger.Config)) app.HandlerFunc {
 	_ = prefix // prefix 由业务 h.GET 路由路径体现(见上),上游无此配置项
@@ -90,7 +90,7 @@ func SwaggerV2(opts ...func(*httpSwagger.Config)) app.HandlerFunc {
 // 完整示例:
 //
 //	contrib.RegisterSwaggerV2(h,
-//	    mw.WithSwaggerURL("http://localhost:8888/swagger/doc.json"),
+//	    contrib.WithSwaggerURL("http://localhost:8888/swagger/doc.json"),
 //	    httpSwagger.DeepLinking(true),
 //	)
 func RegisterSwaggerV2(h *server.Hertz, opts ...func(*httpSwagger.Config)) {
