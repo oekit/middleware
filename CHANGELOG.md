@@ -1,5 +1,11 @@
 
 
+## [v0.34.4] — 2026-12-28
+
+- fix(ratelimit): 构造期拦截 NaN 速率，不再静默降级为不限速（#497）
+
+关联问题单：middleware#497。
+
 ## [v0.34.3] — 2026-12-28
 
 - docs(contrib): godoc 示例限定符由 mw. 改为 contrib.（#491）
