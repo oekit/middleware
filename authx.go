@@ -2,10 +2,26 @@ package mw
 
 import (
 	"context"
+	"reflect"
 
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/oekit/authx/identity"
 )
+
+// isNilAuthx 判定 v 是否为 nil（含 typed-nil）：接口恒等判定（v == nil）只挡
+// 无类型 nil，挡不住装了 nil 指针的接口值（如 (*myAuthorizer)(nil)）——放行后
+// 会在每请求的 Authorize/Verify 调用上裸 nil-deref panic（middleware#502）。
+func isNilAuthx(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return rv.IsNil()
+	}
+	return false
+}
 
 // 本文件是 oekit/authx/identity 协议中立身份契约的接入壳（#342，2026-11-28
 // 治理审计 §4.1）：审计判定 mw 的身份三件套签名绑定 hertz RequestContext，
@@ -51,7 +67,7 @@ func SubjectFromAuthx(sub identity.Subject) Subject {
 // Path 取自 Subject 的回填值（BearerTokenAuth/SmartAuth 调 Authorize 前已按
 // 本次请求回填，无需再读 RequestContext——摘取壳因此连 c 都不碰）。
 //
-// ax 为 nil 构造期 panic（fail-fast，#97 同哲学：nil 钩子会在请求期静默放行）。
+// ax 为 nil（含 typed-nil）构造期 panic（fail-fast，#97 同哲学：nil 钩子会在请求期静默放行）。
 //
 // 用法：
 //
@@ -60,7 +76,7 @@ func SubjectFromAuthx(sub identity.Subject) Subject {
 //	    mw.WithAuthxAuthorizer(myCasbin), // 实现 identity.Authorizer
 //	))
 func NewAuthxAuthorizer(ax identity.Authorizer) Authorizer {
-	if ax == nil {
+	if isNilAuthx(ax) {
 		panic("mw.NewAuthxAuthorizer: nil identity.Authorizer (would silently skip authorization)")
 	}
 	return authxAuthorizer{ax: ax}
@@ -87,7 +103,7 @@ func (a authxAuthorizer) Authorize(ctx context.Context, _ *app.RequestContext, s
 // %w 包装）即 mw.ErrInvalidToken/ErrForbidden（同值别名），BearerTokenAuth 的
 // 401/403/500 分型零翻译生效。
 //
-// ax 为 nil 构造期 panic（fail-fast：nil verifier 在构造期被
+// ax 为 nil（含 typed-nil）构造期 panic（fail-fast：nil verifier 在构造期被
 // BearerTokenAuth 的「凭证校验单源」校验拦下前，先在这里炸出更近的因）。
 //
 // 用法：
@@ -96,7 +112,7 @@ func (a authxAuthorizer) Authorize(ctx context.Context, _ *app.RequestContext, s
 //	    mw.WithAuthxTokenVerifier(myFlowVerifier), // 实现 identity.TokenVerifier
 //	))
 func NewAuthxTokenVerifier(ax identity.TokenVerifier) TokenVerifier {
-	if ax == nil {
+	if isNilAuthx(ax) {
 		panic("mw.NewAuthxTokenVerifier: nil identity.TokenVerifier (would fail-open at request time)")
 	}
 	return authxTokenVerifier{ax: ax}
