@@ -1,5 +1,11 @@
 
 
+## [v0.34.5] — 2026-12-28
+
+- authx 门面 NewAuthxAuthorizer/NewAuthxTokenVerifier nil 守卫补 typed-nil（#502）；i18n 合并多条 Accept-Language 字段行（#503）
+
+关联问题单：middleware#502、middleware#503。
+
 ## [v0.34.4] — 2026-12-28
 
 - fix(ratelimit): 构造期拦截 NaN 速率，不再静默降级为不限速（#497）
