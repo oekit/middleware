@@ -167,7 +167,7 @@ func WithI18nLoaderTimeout(d time.Duration) I18nOption {
 //  1. catalog 为空且配置了 BundleLoader → lazy load 一次(同步,single-flight
 //     去重;失败记 Warn 并退避 1s,窗口内降级不重试,#182;loader 带单次预算
 //     缺省 3s、等待位有界、挂起态同口径进退避,#211)
-//  2. 读 Accept-Language header(支持 q-value,q=0 视为不可接受;
+//  2. 读 Accept-Language header(多条字段行按 RFC 9110 §5.3 逗号合并后同解;支持 q-value,q=0 视为不可接受;
 //     语言 tag 大小写不敏感)
 //  3. 匹配 Catalog 里已注册的语言:精确 → 连字符边界前缀(en 匹配 en-US,
 //     不匹配 encyclopedia;多个候选取字典序最小,结果确定)
@@ -223,7 +223,11 @@ func I18n(opts ...I18nOption) app.HandlerFunc {
 	return func(ctx context.Context, c *app.RequestContext) {
 		catalog := st.ensureCatalog(ctx)
 
-		accept := string(c.GetHeader("Accept-Language"))
+		// RFC 9110 §5.3：列表型字段（Accept-Language = #(language-range [weight])）
+		// 拆成多条同名字段行是合法 wire 形态，接收方须按序以逗号合并后同解。
+		// hertz 的 GetHeader 只返回首条字段行（第二行及之后的语言完全丢失）——
+		// 改读全部字段行按逗号合并后再交 pickLang（其逗号切分 + q 解析无需改动）。
+		accept := strings.Join(c.Request.Header.GetAll("Accept-Language"), ",")
 		lang := pickLang(accept, st.defaultLang, catalog)
 		ctx = context.WithValue(ctx, i18nCtxKey{}, lang)
 		ctx = context.WithValue(ctx, i18nDefaultCtxKey{}, st.defaultLang)
