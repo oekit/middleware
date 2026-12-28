@@ -23,7 +23,7 @@ require (
 	github.com/oekit/authx v0.25.1
 	github.com/oekit/concurrency v0.55.4
 	github.com/oekit/core/transport/hertzbridge v0.1.2
-	github.com/oekit/logx v0.19.3
+	github.com/oekit/logx v0.20.0
 	github.com/oekit/metrics v0.8.2
 	github.com/oekit/registry v0.12.2
 	github.com/oekit/tracing v0.11.2
