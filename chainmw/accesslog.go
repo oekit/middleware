@@ -85,9 +85,14 @@ type accessLogConfig struct {
 }
 
 // WithLogger 注入 logger（默认 logx.Delegating("chainmw-accesslog")）。
-// 日志经 Ctx* 方法输出，自动携带 trace_id。
+// 日志经 Ctx* 方法输出，自动携带 trace_id。nil（含 typed-nil）被忽略
+// （保持默认 logger，middleware#510）。
 func WithLogger(l logx.Logger) AccessLogOption {
-	return func(c *accessLogConfig) { c.logger = l }
+	return func(c *accessLogConfig) {
+		if !isNil(l) {
+			c.logger = l
+		}
+	}
 }
 
 // WithLogMessage 自定义日志消息（默认 "access"）。
