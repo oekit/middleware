@@ -1,5 +1,11 @@
 
 
+## [v0.34.6] — 2026-12-30
+
+- logger 选项 nil 守卫补 typed-nil（access/audit/chainmw）（#510）
+
+关联问题单：middleware#510。
+
 ## [v0.34.5] — 2026-12-28
 
 - authx 门面 NewAuthxAuthorizer/NewAuthxTokenVerifier nil 守卫补 typed-nil（#502）；i18n 合并多条 Accept-Language 字段行（#503）
