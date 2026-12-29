@@ -8,10 +8,11 @@ import (
 	"github.com/oekit/authx/identity"
 )
 
-// isNilAuthx 判定 v 是否为 nil（含 typed-nil）：接口恒等判定（v == nil）只挡
-// 无类型 nil，挡不住装了 nil 指针的接口值（如 (*myAuthorizer)(nil)）——放行后
-// 会在每请求的 Authorize/Verify 调用上裸 nil-deref panic（middleware#502）。
-func isNilAuthx(v any) bool {
+// isNil 判定 v 是否为 nil（含 typed-nil）：接口恒等判定（v == nil）只挡无类型
+// nil，挡不住装了 nil 指针的接口值（如 (*myAuthorizer)(nil)）——放行后会在
+// 每请求的 Authorize/Verify/Log 调用上裸 nil-deref panic（middleware#502 / #510）。
+// 包级单源：authx 构造器与 WithAccessLogLogger/WithAuditLogLogger 等选项守卫共用。
+func isNil(v any) bool {
 	if v == nil {
 		return true
 	}
@@ -76,7 +77,7 @@ func SubjectFromAuthx(sub identity.Subject) Subject {
 //	    mw.WithAuthxAuthorizer(myCasbin), // 实现 identity.Authorizer
 //	))
 func NewAuthxAuthorizer(ax identity.Authorizer) Authorizer {
-	if isNilAuthx(ax) {
+	if isNil(ax) {
 		panic("mw.NewAuthxAuthorizer: nil identity.Authorizer (would silently skip authorization)")
 	}
 	return authxAuthorizer{ax: ax}
@@ -112,7 +113,7 @@ func (a authxAuthorizer) Authorize(ctx context.Context, _ *app.RequestContext, s
 //	    mw.WithAuthxTokenVerifier(myFlowVerifier), // 实现 identity.TokenVerifier
 //	))
 func NewAuthxTokenVerifier(ax identity.TokenVerifier) TokenVerifier {
-	if isNilAuthx(ax) {
+	if isNil(ax) {
 		panic("mw.NewAuthxTokenVerifier: nil identity.TokenVerifier (would fail-open at request time)")
 	}
 	return authxTokenVerifier{ax: ax}

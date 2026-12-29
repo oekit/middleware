@@ -252,11 +252,11 @@ func WithAuditLogSink(sink AuditSink) AuditLogOption {
 }
 
 // WithAuditLogLogger 注入内建日志 sink 的输出 logger（Sinks 为空时生效）。
-// nil 被忽略（保持默认 logx.Delegating("audit")）。对齐 WithAccessLogLogger
-// 的防双写口径。
+// nil（含 typed-nil）被忽略（保持默认 logx.Delegating("audit")，middleware#510）。
+// 对齐 WithAccessLogLogger 的防双写口径。
 func WithAuditLogLogger(l logx.Logger) AuditLogOption {
 	return func(o *AuditLogOptions) {
-		if l != nil {
+		if !isNil(l) {
 			o.Logger = l
 		}
 	}
@@ -619,7 +619,7 @@ func defaultAuditClientIP(c *app.RequestContext) string {
 func (cfg *auditConfig) emit(ctx context.Context, ev AuditEvent) {
 	if len(cfg.sinks) == 0 {
 		logger := cfg.logger
-		if logger == nil {
+		if isNil(logger) {
 			logger = auditLog
 		}
 		logAuditEvent(ctx, logger, ev)

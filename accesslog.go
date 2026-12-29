@@ -256,13 +256,14 @@ func WithAccessLogSilent() AccessLogOption {
 //
 // 默认用内建 logx.Delegating("access")；注入后访问记录仍由本中间件写出
 // （消息 "request" 与字段 method/path/status/latency_ms/ip 不变），只是落到
-// 宿主的后端——宿主不必再写一份，避免双写。nil 被忽略（保持默认 logger）。
+// 宿主的后端——宿主不必再写一份，避免双写。nil（含 typed-nil）被忽略
+// （保持默认 logger，middleware#510）。
 //
 // 宿主用 zap 等非 logx 后端时，可自行实现 logx.Logger 接口做适配；若只是
 // 想换后端而不改字段，用 logx.SetDefault 整体替换更省事。
 func WithAccessLogLogger(l logx.Logger) AccessLogOption {
 	return func(o *AccessLogOptions) {
-		if l != nil {
+		if !isNil(l) {
 			o.Logger = l
 		}
 	}
@@ -408,7 +409,7 @@ func AccessLogMiddleware(opts ...AccessLogOption) app.HandlerFunc {
 	// logger 解析顺序：显式注入 > 内建 Delegating（#38）。静默模式下 logger
 	// 只用于 sink 故障告警，且静默优先——告警也不写。
 	logger := cfg.Logger
-	if logger == nil {
+	if isNil(logger) {
 		logger = accessLog
 	}
 

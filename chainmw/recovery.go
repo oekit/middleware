@@ -53,9 +53,14 @@ func WithRecoveryReporterBudget(d time.Duration) RecoveryOption {
 }
 
 // WithRecoveryLogger 注入 logger（默认 logx.Delegating("chainmw-recovery")）。
-// 日志经 Ctx* 方法输出，自动携带 trace_id。
+// 日志经 Ctx* 方法输出，自动携带 trace_id。nil（含 typed-nil）被忽略
+// （保持默认 logger，middleware#510）。
 func WithRecoveryLogger(l logx.Logger) RecoveryOption {
-	return func(c *recoveryConfig) { c.logger = l }
+	return func(c *recoveryConfig) {
+		if !isNil(l) {
+			c.logger = l
+		}
+	}
 }
 
 // WithRecoveryReporter 注入监控上报钩子（sentry/datadog 等业务适配器）。
