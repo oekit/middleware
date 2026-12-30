@@ -387,8 +387,8 @@ github.com/nats-io/nuid v1.0.1/go.mod h1:19wcPz3Ph3q0Jbyiqsd0kePYG7A95tJPxeL+1OS
 github.com/nxadm/tail v1.4.8 h1:nPr65rt6Y5JFSKQO7qToXr7pePgD6Gwiw05lkbyAQTE=
 github.com/nxadm/tail v1.4.8/go.mod h1:+ncqLTQzXmGhMZNUePPaPqPvBxHAIsmXswZKocGu+AU=
 github.com/nyaruka/phonenumbers v1.0.55/go.mod h1:sDaTZ/KPX5f8qyV9qN+hIm+4ZBARJrupC6LuhshJq1U=
-github.com/oekit/authx v0.26.1 h1:m6UsGf1FGFI1+L3ZWeJta1WJG3+VAnhMHG5g+J5vd3Y=
-github.com/oekit/authx v0.26.1/go.mod h1:DfH5asPk4W3GBXwIdmm77l6r71LWgNhCIo1PLxz0lUU=
+github.com/oekit/authx v0.26.2 h1:Id7rOlnEUINo0jv00bgz37aJoVKceYOeZkqSBimFMOQ=
+github.com/oekit/authx v0.26.2/go.mod h1:wjVuLpu/zRf4RGGcMqvegMGE+pt57AbX/TMyjcBiHGo=
 github.com/oekit/concurrency v0.55.7 h1:xd/ysHw9NIGAYgBxQsM2XMvVyMrlqh1ML/MNGLp9DnE=
 github.com/oekit/concurrency v0.55.7/go.mod h1:LbWS5pWHZa+uU86RHomm1/maHL179lNJnEXa8+Q8Ab8=
 github.com/oekit/core v0.25.5 h1:yxJstDvL5jct/q9KusmOUEAUDLFkLHyfMYDUl7uBw0c=
@@ -397,10 +397,10 @@ github.com/oekit/core/transport/hertzbridge v0.1.2 h1:9qo6NbG8ojKuu/U+p1gy5L61ia
 github.com/oekit/core/transport/hertzbridge v0.1.2/go.mod h1:UFAYVxIdbkNPds83vlHBYTNwroGZntw7y5G4DyD9i+c=
 github.com/oekit/logx v0.20.1 h1:PgY2d52lGcB2fpVVPxAsaAzpvVbAXykjLorvmId9cUA=
 github.com/oekit/logx v0.20.1/go.mod h1:aIxiaegg9jzyvXhGXNcjq7ljAdVC2ERUCHqGN+thui0=
-github.com/oekit/metrics v0.8.3 h1:ceKkmmTmtBDYKXDawrpq1l0Uf65rFTJLVCNFmWeyriw=
-github.com/oekit/metrics v0.8.3/go.mod h1:2v3851Q0uTtKWOKt0MtlxcsE7X5gf2XDBjbpyk7dyyM=
-github.com/oekit/pkg v0.94.1 h1:YvrmLX63ZqkxR2qbHJTCeSjAUkpVBgvOUDtDhVbOLtI=
-github.com/oekit/pkg v0.94.1/go.mod h1:Cr6sJpBX2a0gAIgLa32+NY69h/UZtuN6L1ZdXtP9upo=
+github.com/oekit/metrics v0.8.4 h1:UOpA5MhhXp7ZRYPTBY731fhSmvZXHSzv/f1L6w6Kr7g=
+github.com/oekit/metrics v0.8.4/go.mod h1:OeYRQjLa2r2rK3LtXJz117q3OUboXDTQ6NhQFsElOSI=
+github.com/oekit/pkg v0.94.2 h1:zprL2Pc+XVHzjwnLujzZlQKZkp0p/75E5PcYOS9pf+k=
+github.com/oekit/pkg v0.94.2/go.mod h1:Cr6sJpBX2a0gAIgLa32+NY69h/UZtuN6L1ZdXtP9upo=
 github.com/oekit/registry v0.12.3 h1:yrb9Rnzi33Q5aET++2oIZ+fB8C+PFaJbMKupvPLo1Y4=
 github.com/oekit/registry v0.12.3/go.mod h1:NgAirKryvXdpadSyw0X4vh1JXBZDapxl4Ao3hWfLgls=
 github.com/oekit/tracing v0.11.2 h1:1qaXzNF9taL9sqmjRXY4NIseTXfLy/8+z4A0rBQilCw=
