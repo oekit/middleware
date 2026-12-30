@@ -2,6 +2,7 @@ package mw
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/cloudwego/hertz/pkg/app"
@@ -279,6 +280,10 @@ func WithAccessLogLogger(l logx.Logger) AccessLogOption {
 //	    mw.WithAccessLogTrustedProxies("10.0.0.0/8"),
 //	)
 //
+// 第三参 xff 是合并后的完整 X-Forwarded-For 链原文（多条字段行按 RFC 9110
+// §5.3 逗号拼接；#516）——注入函数的安全前提（pkg/convert.ResolveClientIP
+// 「从 XFF 右向左扫描」）建立在拿到完整链之上。
+//
 // nil 不覆盖既有配置。函数在每请求路径上调用，保持轻量。
 func WithAccessLogClientIP(fn func(remoteAddr, xff string, trustedProxies []string) string) AccessLogOption {
 	return func(o *AccessLogOptions) {
@@ -305,7 +310,13 @@ func WithAccessLogTrustedProxies(proxies ...string) AccessLogOption {
 // 显式注入；注入缝的第三参由 trustedProxies（TrustedProxies 字段）透传（#253）。
 func resolveClientIP(c *app.RequestContext, fn func(remoteAddr, xff string, trustedProxies []string) string, trustedProxies []string) string {
 	if fn != nil {
-		return fn(c.RemoteAddr().String(), string(c.Request.Header.Peek("X-Forwarded-For")), trustedProxies)
+		// X-Forwarded-For 是列表型字段（RFC 9110 §5.3）：多条字段行（追加型
+		// 代理 Add 形态）与单行逗号合并语义等价。Peek/Get 只取首行会截断链，
+		// 让客户端可控的前段在注入函数（如 convert.ResolveClientIP）的右向左
+		// 可信扫描里胜出成为审计 ClientIP（#516，对齐 clientip 的 GetAll+Join
+		// 修法与同仓 i18n#503 的多行合并口径）。
+		xff := strings.Join(c.Request.Header.GetAll("X-Forwarded-For"), ",")
+		return fn(c.RemoteAddr().String(), xff, trustedProxies)
 	}
 	return hostOnly(c.RemoteAddr().String())
 }
