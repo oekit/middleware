@@ -1,5 +1,11 @@
 
 
+## [v0.34.7] — 2026-12-30
+
+- accesslog ClientIP 注入缝改为合并多行 X-Forwarded-For 全链（#516）
+
+关联问题单：middleware#516。
+
 ## [v0.34.6] — 2026-12-30
 
 - logger 选项 nil 守卫补 typed-nil（access/audit/chainmw）（#510）
