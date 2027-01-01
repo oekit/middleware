@@ -8,7 +8,7 @@ import (
 	"strings"
 
 	"github.com/cloudwego/hertz/pkg/app"
-	"github.com/oekit/authx/identity"
+	"github.com/oekit/kitx/identity"
 	"github.com/oekit/logx"
 	ekiterrors "github.com/oekit/pkg/errors"
 )
@@ -20,8 +20,8 @@ var authLog = logx.Delegating("middleware-auth")
 // fmt.Errorf("...: %w", mw.ErrInvalidToken) 包装）时，BearerTokenAuth
 // 按「静态 token 不匹配」同语义回 401。
 //
-// #342 起是 identity.ErrInvalidToken 的**同值别名**：authx 实现返回 identity
-// 哨兵（authx/identity 契约见其包文档），mw 侧 errors.Is 直接命中——两条
+// #342 起是 identity.ErrInvalidToken 的**同值别名**：kitx 实现返回 identity
+// 哨兵（kitx/identity 契约见其包文档），mw 侧 errors.Is 直接命中——两条
 // 身份栈的错误语义零翻译。唯一可观测变化是哨兵消息文本（原 "mw: invalid
 // token"，现 "identity: invalid token"）：errors.Is 判定不受影响。
 //
@@ -45,9 +45,9 @@ var ErrForbidden = identity.ErrForbidden
 // 默认 UserID 为空(纯 BearerToken 模式不解析),业务可借 WithAuthSubjectExtractor
 // 从 JWT claims 填充。
 //
-// 协议中立投影：Authx() 把本结构转成 authx/identity.Subject（#342，身份与
+// 协议中立投影：Authx() 把本结构转成 kitx/identity.Subject（#342，身份与
 // 传输面在契约层分离——Method/Path 走 identity.RequestInfo 通道）；反向转换
-// 用 SubjectFromAuthx。authx 生态实现经 NewAuthxAuthorizer / NewAuthxToken-
+// 用 SubjectFromAuthx。kitx 生态实现经 NewAuthxAuthorizer / NewAuthxToken-
 // Verifier 接入本包接口，不再手搬 Claims。
 type Subject struct {
 	// UserID 用户唯一标识(由 SubjectExtractor 填充;默认为空——X-User-Id
@@ -84,7 +84,7 @@ type Subject struct {
 //
 // 官方依据:https://www.cloudwego.io/zh/docs/hertz/tutorials/third-party/middleware/casbin/
 //
-// #342 起 authx 侧实现免手搓桥接：实现协议中立的 authx/identity.Authorizer
+// #342 起 kitx 侧实现免手搓桥接：实现协议中立的 kitx/identity.Authorizer
 // 后经 NewAuthxAuthorizer（或 WithAuthxAuthorizer 糖）接入，本接口的 hertz
 // 绑定签名保持不变（存量 casbin adapter 零迁移）。
 type Authorizer interface {
@@ -132,7 +132,7 @@ type SubjectExtractor func(c *app.RequestContext) Subject
 // 已校验身份不得被客户端可控请求头二次改写。需要结合请求上下文判定的
 // verifier 可直接读 c（例如 mTLS 对端证书、转发头）。
 //
-// #342 起 authx 侧实现免手搓桥接：实现协议中立的 authx/identity.TokenVerifier
+// #342 起 kitx 侧实现免手搓桥接：实现协议中立的 kitx/identity.TokenVerifier
 // 后经 NewAuthxTokenVerifier（或 WithAuthxTokenVerifier 糖）接入；identity
 // 哨兵与 mw.ErrInvalidToken/mw.ErrForbidden 同值，401/403 分型零翻译。
 type TokenVerifier interface {

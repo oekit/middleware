@@ -13,15 +13,15 @@ import (
 	"github.com/cloudwego/hertz/pkg/common/test/assert"
 	"github.com/cloudwego/hertz/pkg/common/ut"
 	"github.com/cloudwego/hertz/pkg/route"
-	"github.com/oekit/authx/identity"
+	"github.com/oekit/kitx/identity"
 )
 
-// 本文件是「authx 实现满足 middleware 适配器」的契约测试（#342，治理审计
-// §4.1）：authx/identity 协议中立实现经 NewAuthxTokenVerifier /
+// 本文件是「kitx 实现满足 middleware 适配器」的契约测试（#342，治理审计
+// §4.1）：kitx/identity 协议中立实现经 NewAuthxTokenVerifier /
 // NewAuthxAuthorizer（及 WithAuthx* 糖）接进 BearerTokenAuth 的全路径回归——
 // 200/401/403/500 四出口 + 哨兵同值别名 + Subject 双向投影 + 路由信息摘取。
 
-// axFlowVerifier 是 authx 形态的 TokenVerifier 参考实现（模拟 authx/auth
+// axFlowVerifier 是 kitx 形态的 TokenVerifier 参考实现（模拟 kitx/auth
 // Flow.ParseAccess 的投影形态）：token=="good" 放出身份；"deny" 表达「已识别
 // 但拒绝接入」（403 语义）；其余 401。RequestInfo 为空 = 适配器没填路由信息，
 // 直接报错（适配契约：Method/Path 必须按请求摘取）。
@@ -45,7 +45,7 @@ func (axFlowVerifier) Verify(_ context.Context, req identity.RequestInfo, token 
 	}
 }
 
-// axCasbinAuthorizer 是 authx 形态的 Authorizer 参考实现：仅放行
+// axCasbinAuthorizer 是 kitx 形态的 Authorizer 参考实现：仅放行
 // u-9 对 GET /api/users，其余拒绝（记录入参供断言）。
 type axCasbinAuthorizer struct {
 	mu      sync.Mutex
@@ -61,8 +61,8 @@ func (a *axCasbinAuthorizer) Authorize(_ context.Context, sub identity.Subject, 
 	return sub.UserID == "u-9" && req.Method == "GET" && req.Path == "/api/users", nil
 }
 
-// 编译期断言：authx 实现经适配器满足 mw 接口（审计缺口「grep Authorizer
-// authx = 空」的闭合面——authx 形状现在能以类型系统证明接得上 mw）。
+// 编译期断言：kitx 实现经适配器满足 mw 接口（审计缺口「grep Authorizer
+// authx = 空」的闭合面——kitx 形状现在能以类型系统证明接得上 mw）。
 var (
 	_ TokenVerifier = NewAuthxTokenVerifier(axFlowVerifier{})
 	_ Authorizer    = NewAuthxAuthorizer(&axCasbinAuthorizer{})
@@ -88,7 +88,7 @@ func newAuthxProbeEngine(opts ...BearerTokenOption) (*route.Engine, map[string]*
 }
 
 // TestSentinelsAreIdentityAliases 验证 mw 哨兵与 identity 哨兵同值（同值
-// 别名，非包装）：authx 实现返回 identity.ErrInvalidToken/ErrForbidden，
+// 别名，非包装）：kitx 实现返回 identity.ErrInvalidToken/ErrForbidden，
 // mw 侧 errors.Is 直接命中（错误语义零翻译，#342 打通的判定面）。别名关系
 // 用 == 断言（值同一性，比 errors.Is 更强也免 SA1032 误报）。
 func TestSentinelsAreIdentityAliases(t *testing.T) {
@@ -135,7 +135,7 @@ func TestNewAuthxNilPanics(t *testing.T) {
 	assert.Panic(t, func() { _ = WithAuthxTokenVerifier(nil) })
 }
 
-// TestBearerTokenAuth_AuthxVerifier 端到端：authx 实现 + WithAuthxTokenVerifier
+// TestBearerTokenAuth_AuthxVerifier 端到端：kitx 实现 + WithAuthxTokenVerifier
 // 的 200/401/403 三出口，Subject 经 ctx/RequestContext 双出口可读且 Method/
 // Path 按请求回填。
 func TestBearerTokenAuth_AuthxVerifier(t *testing.T) {
@@ -169,7 +169,7 @@ func TestBearerTokenAuth_AuthxVerifier(t *testing.T) {
 	assert.DeepEqual(t, http.StatusForbidden, r.StatusCode())
 }
 
-// TestBearerTokenAuth_AuthxAuthorizer 端到端：authx Authorizer 经
+// TestBearerTokenAuth_AuthxAuthorizer 端到端：kitx Authorizer 经
 // WithAuthxAuthorizer 接入——允许放行、拒绝 403；identity.RequestInfo 收到
 // 本次请求的路由信息（path-pattern 路由的数据面）。
 func TestBearerTokenAuth_AuthxAuthorizer(t *testing.T) {
@@ -199,7 +199,7 @@ func TestBearerTokenAuth_AuthxAuthorizer(t *testing.T) {
 }
 
 // TestBearerTokenAuth_AuthxVerifierBackendError 校验后端故障（非哨兵 error）
-// 归 500：不伪装成 401 的分型契约在 authx 接入形态下同样成立。
+// 归 500：不伪装成 401 的分型契约在 kitx 接入形态下同样成立。
 func TestBearerTokenAuth_AuthxVerifierBackendError(t *testing.T) {
 	backendDown := errors.New("idp unreachable")
 	h, _ := newAuthxProbeEngine(WithAuthxTokenVerifier(identity.TokenVerifierFunc(
@@ -217,7 +217,7 @@ func TestBearerTokenAuth_AuthxVerifierBackendError(t *testing.T) {
 // 契约的两条接入缝行为一致）。
 func TestSmartAuth_AuthxSentinel(t *testing.T) {
 	parse := JWTParseFunc(func(_ context.Context, token string) (Subject, error) {
-		// 业务通常在这里调 authx/jwt 校验面；这里用 identity 哨兵表达 401 语义。
+		// 业务通常在这里调 kitx/jwt 校验面；这里用 identity 哨兵表达 401 语义。
 		if token != "good" {
 			return Subject{}, fmt.Errorf("bad token: %w", identity.ErrInvalidToken)
 		}

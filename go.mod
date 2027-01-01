@@ -20,9 +20,9 @@ require (
 	github.com/hertz-contrib/reverseproxy v1.0.6
 	github.com/hertz-contrib/sessions v1.0.3
 	github.com/larksuite/oapi-sdk-go/v3 v3.15.0
-	github.com/oekit/authx v0.26.4
 	github.com/oekit/concurrency v0.55.9
 	github.com/oekit/core/transport/hertzbridge v0.1.4
+	github.com/oekit/kitx v0.27.0
 	github.com/oekit/logx v0.20.2
 	github.com/oekit/metrics v0.8.5
 	github.com/oekit/registry v0.12.4
