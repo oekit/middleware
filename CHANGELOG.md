@@ -1,5 +1,9 @@
 
 
+## [v0.35.0] — 2027-01-01
+
+- BREAKING: 依赖与导入自 authx 迁到 kitx（oekit/authx 改名回 oekit/kitx）——go.mod require github.com/oekit/kitx v0.27.0，import authx/identity → kitx/identity；公开 API 名（Authx()/WithAuthxTokenVerifier/SubjectFromAuthx 等）保持不变。消费方需把 github.com/oekit/authx 换成 github.com/oekit/kitx（旧路径冻结 v0.26.4）
+
 ## [v0.34.8] — 2027-01-01
 
 - 矩阵依赖地板对齐：authx v0.26.2 → v0.26.3、concurrency v0.55.7 → v0.55.8、core v0.25.5 → v0.25.6、core/transport/hertzbridge v0.1.2 → v0.1.3、logx v0.20.1 → v0.20.2、pkg v0.94.3 → v0.94.4、registry v0.12.3 → v0.12.4；上游 larksuite/oapi-sdk-go v3.14.0 → v3.15.0；无 API 变更
