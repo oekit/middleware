@@ -1,5 +1,9 @@
 
 
+## [v0.34.8] — 2027-01-01
+
+- 矩阵依赖地板对齐：authx v0.26.2 → v0.26.3、concurrency v0.55.7 → v0.55.8、core v0.25.5 → v0.25.6、core/transport/hertzbridge v0.1.2 → v0.1.3、logx v0.20.1 → v0.20.2、pkg v0.94.3 → v0.94.4、registry v0.12.3 → v0.12.4；上游 larksuite/oapi-sdk-go v3.14.0 → v3.15.0；无 API 变更
+
 ## [v0.34.7] — 2026-12-30
 
 - accesslog ClientIP 注入缝改为合并多行 X-Forwarded-For 全链（#516）
