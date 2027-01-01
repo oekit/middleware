@@ -20,9 +20,9 @@ require (
 	github.com/hertz-contrib/reverseproxy v1.0.6
 	github.com/hertz-contrib/sessions v1.0.3
 	github.com/larksuite/oapi-sdk-go/v3 v3.15.0
-	github.com/oekit/authx v0.26.4
 	github.com/oekit/concurrency v0.55.9
 	github.com/oekit/core/transport/hertzbridge v0.1.4
+	github.com/oekit/kitx v0.27.0
 	github.com/oekit/logx v0.20.2
 	github.com/oekit/metrics v0.8.5
 	github.com/oekit/registry v0.12.4
@@ -88,7 +88,7 @@ require (
 	github.com/klauspost/cpuid/v2 v2.4.2 // indirect
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
 	github.com/oekit/core v0.25.7
-	github.com/oekit/pkg v0.94.4
+	github.com/oekit/pkg v0.95.0
 	github.com/pkg/errors v0.9.1 // indirect
 	github.com/prometheus/client_model v0.6.3 // indirect
 	github.com/prometheus/common v0.74.0 // indirect

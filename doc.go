@@ -33,16 +33,16 @@
 //     Allow 拒绝 → 503/body code 50300，放行按响应状态码回填 Promise）
 //   - BearerTokenAuth   — Bearer Token 认证（Authorizer 鉴权钩子；token 未配置
 //     且未 WithAuthDisabled 时构造期 panic，fail-fast；可插拔 TokenVerifier +
-//     authx/identity 协议中立身份契约接入壳——WithAuthxTokenVerifier/
-//     WithAuthxAuthorizer 直接接 authx 实现，哨兵同值别名 401/403 分型零翻译，
+//     kitx/identity 协议中立身份契约接入壳——WithAuthxTokenVerifier/
+//     WithAuthxAuthorizer 直接接 kitx 实现，哨兵同值别名 401/403 分型零翻译，
 //     #293/#342；#356 三面增强：哨兵 %w 包装的细节文本透传进响应体、
 //     WithAuthTolerant 可选认证（有 Bearer 就验、失败按匿名放行）、
 //     StatusCode() int 状态码面）
 //   - 身份契约接入壳（authx.go，#342）— mw.Subject.Authx()/SubjectFromAuthx
 //     双向投影 + NewAuthxAuthorizer/NewAuthxTokenVerifier（nil 构造期 panic）
 //   - WithAuthxAuthorizer/WithAuthxTokenVerifier 糖：协议中立形状单点在
-//     authx/identity（authx#269，2026-11-28 治理审计 §4.1），本包只保留
-//     RequestContext 摘取壳——authx 生态实现（auth Flow 校验面、casbin 等）
+//     kitx/identity（kitx#269，2026-11-28 治理审计 §4.1），本包只保留
+//     RequestContext 摘取壳——kitx 生态实现（auth Flow 校验面、casbin 等）
 //     免手搓桥接；ErrInvalidToken/ErrForbidden 为 identity 哨兵同值别名
 //     （errors.Is 双向命中，401/403 分型零翻译）
 //   - SmartAuth / SmartRBAC — 双模式认证/鉴权（#169）：网关信任头立证
