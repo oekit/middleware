@@ -1,5 +1,9 @@
 
 
+## [v0.35.1] — 2027-01-02
+
+- feat(timeout)：新增协作式请求超时中间件 RequestTimeoutMiddleware / EndpointTimeout / TimeoutConfig——deadline 经 ctx 传播而非中断 Hertz handler 链；handler 忽略 ctx 超时后返回时，未触碰的 200 响应经 ErrorResp 改写为 504（#535）
+
 ## [v0.35.0] — 2027-01-01
 
 - BREAKING: 依赖与导入自 authx 迁到 kitx（oekit/authx 改名回 oekit/kitx）——go.mod require github.com/oekit/kitx v0.27.0，import authx/identity → kitx/identity；公开 API 名（Authx()/WithAuthxTokenVerifier/SubjectFromAuthx 等）保持不变。消费方需把 github.com/oekit/authx 换成 github.com/oekit/kitx（旧路径冻结 v0.26.4）
