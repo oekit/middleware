@@ -32,6 +32,12 @@ func DefaultTimeoutConfig() TimeoutConfig {
 // RequestContext belongs to the server. If a handler ignores ctx and returns
 // after the deadline, this layer rewrites an untouched 200 response to 504.
 func RequestTimeoutMiddleware(cfg TimeoutConfig) app.HandlerFunc {
+	if cfg.Timeout <= 0 {
+		panic("middleware: RequestTimeoutMiddleware requires a positive Timeout")
+	}
+	if cfg.TimeoutMessage == "" {
+		cfg.TimeoutMessage = "request timeout"
+	}
 	skipPaths := make(map[string]bool, len(cfg.SkipPaths))
 	for _, p := range cfg.SkipPaths {
 		skipPaths[p] = true
@@ -44,12 +50,14 @@ func RequestTimeoutMiddleware(cfg TimeoutConfig) app.HandlerFunc {
 		}
 		timeoutCtx, cancel := context.WithTimeout(ctx, cfg.Timeout)
 		defer cancel()
+		start := time.Now()
 		c.Next(timeoutCtx)
 		if errors.Is(timeoutCtx.Err(), context.DeadlineExceeded) {
+			elapsed := time.Since(start)
 			if cfg.OnTimeout != nil {
-				cfg.OnTimeout(path, cfg.Timeout)
+				cfg.OnTimeout(path, elapsed)
 			}
-			logx.Warnf("[timeout] request deadline exceeded: path=%s timeout=%v", path, cfg.Timeout)
+			logx.Warnf("[timeout] request deadline exceeded: path=%s budget=%v elapsed=%v", path, cfg.Timeout, elapsed)
 			writeTimeoutResponse(c, cfg.TimeoutMessage)
 		}
 	}
@@ -64,6 +72,9 @@ func writeTimeoutResponse(c *app.RequestContext, message string) {
 
 // EndpointTimeout applies a cooperative timeout to a single endpoint.
 func EndpointTimeout(timeout time.Duration) app.HandlerFunc {
+	if timeout <= 0 {
+		panic("middleware: EndpointTimeout requires a positive timeout")
+	}
 	return func(ctx context.Context, c *app.RequestContext) {
 		timeoutCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
